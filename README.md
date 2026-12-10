@@ -72,11 +72,15 @@ cargo build --release --locked -j 3
 |---|---|---|
 | `drifox-servo-host-windows-x86_64` | windows-latest | `drifox-servo-host.exe` |
 | `drifox-servo-host-linux-x86_64` | ubuntu-24.04 | `drifox-servo-host` |
-| `drifox-servo-host-macos-arm64` | macos-14 | `drifox-servo-host` |
+| `drifox-servo-host-macos-arm64` | macos-latest | `drifox-servo-host` |
 
-push 到 `main`、PR、手动 `workflow_dispatch` 都会触发。产物在 Actions 运行页的 Artifacts 区下载，保留 30 天。
+- push 到 `main`、PR、手动 `workflow_dispatch`：只构建，产物在 Actions 运行的 Artifacts 区。
+- push tag `v*`：构建完成后自动创建同名 Release，上传三平台二进制。
+- 资产缺失或需要重发：运行 `Publish release` workflow，可指定 tag 与构建 run ID，会从该 run 取产物补传并校验数量为 3。
 
-## 在 DriFox 里使用 CI 产物
+当前版本下载：<https://github.com/martin98-afk/DriFox-Servo/releases>
+
+## 在 DriFox 里使用发布产物
 
 下载后按平台放到主仓：
 
