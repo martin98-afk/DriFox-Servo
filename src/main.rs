@@ -17,6 +17,7 @@ surfman::declare_surfman!();
 
 use base64::Engine as _;
 use dpi::PhysicalSize;
+use gleam::gl::Gl;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::{
@@ -292,6 +293,58 @@ fn publish_rows(
     message(
         view,
         json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end}),
+    );
+}
+
+// GL returns rows from bottom to top. Compare and publish them in display order so the
+// readback buffer can be reused without a separate full-frame vertical flip.
+fn publish_rows_from_gl(
+    view: u32,
+    width: u32,
+    height: u32,
+    generation: u64,
+    target: &mut [u8],
+    pixels: &[u8],
+) {
+    let stride = width as usize * 4;
+    let mut first = 0;
+    let mut end = height as usize;
+    while first < end
+        && target[first * stride..(first + 1) * stride]
+            == pixels[(end - first - 1) * stride..(end - first) * stride]
+    {
+        first += 1;
+    }
+    while end > first
+        && target[(end - 1) * stride..end * stride]
+            == pixels[(height as usize - end) * stride..(height as usize - end + 1) * stride]
+    {
+        end -= 1;
+    }
+    for row in first..end {
+        let source_row = height as usize - row - 1;
+        target[row * stride..(row + 1) * stride]
+            .copy_from_slice(&pixels[source_row * stride..(source_row + 1) * stride]);
+    }
+    message(
+        view,
+        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end}),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn publish_rows_from_gl_flips_rows_without_changing_pixels() {
+    let mut target = vec![0; 3 * 2 * 4];
+    let pixels = [
+        2, 2, 2, 255, 2, 2, 2, 255, 1, 1, 1, 255, 1, 1, 1, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+    ];
+    publish_rows_from_gl(0, 2, 3, 1, &mut target, &pixels);
+    assert_eq!(
+        target,
+        [
+            0, 0, 0, 255, 0, 0, 0, 255, 1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 2, 2, 2, 255,
+        ]
     );
 }
 
@@ -609,6 +662,7 @@ struct HostView {
     frames_paused: bool,
     awaiting_frame: bool,
     frame_buffer: Option<frame_buffer::FrameBuffer>,
+    readback: Vec<u8>,
 }
 
 // 只有 WGL 仍在使用时才切换；显式软件档或 WARP 自身的错误直接返回。
@@ -665,7 +719,8 @@ impl HostView {
         );
         #[cfg(not(windows))]
         let context = initialize();
-        let context = Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
+        let context =
+            Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
         let mut location = location::Location::default();
         location.view = id;
         let page = Rc::new(Page {
@@ -693,6 +748,7 @@ impl HostView {
             frames_paused: false,
             awaiting_frame: false,
             frame_buffer: None,
+            readback: Vec::new(),
         })
     }
     fn command(&mut self, command: Command) -> Result<(), Box<dyn Error>> {
@@ -707,6 +763,12 @@ impl HostView {
             | Command::CloseView => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
+                if paused {
+                    // 隐藏页面不会再读回像素。把软件 surface 缩到最小，释放暂停页
+                    // 持有的 swap-chain backing store；恢复时 Python 会先发送 resize，
+                    // 再解除暂停，因此不会改变可见页面的最终尺寸。
+                    view.resize(PhysicalSize::new(1, 1));
+                }
                 // 隐藏视图让 Servo 停掉动画、把定时器下限降到 1s、display list 跳过绘制。
                 // 与 frames_paused 是同一处状态切换，不另设标志：两者语义都是「本页不可见」。
                 // 两个分支都置脏：set_hidden 只提交 display list，不碰本宿主的 page.dirty，
@@ -1019,18 +1081,41 @@ impl HostView {
             context.prepare_for_rendering();
             self.view.paint();
             let size = context.size();
-            let rect = DeviceIntRect::new(
-                DeviceIntPoint::zero(),
-                DeviceIntPoint::new(size.width as i32, size.height as i32),
-            );
-            if let Some(image) = context.read_to_image(rect) {
-                let shared = self.frame_buffer.as_mut().is_some_and(|buf| {
-                    buf.publish(self.page.id, image.width(), image.height(), image.as_raw())
-                });
-                if !shared {
-                    packet(self.page.id, image.width(), image.height(), image.as_raw())?;
+            // `prepare_for_rendering` binds Servo's current framebuffer. Rebind after painting
+            // because page rendering may leave another framebuffer selected.
+            context.prepare_for_rendering();
+            let width = size.width as usize;
+            let height = size.height as usize;
+            let len = width
+                .checked_mul(height)
+                .and_then(|value| value.checked_mul(4));
+            if let Some(len) = len {
+                self.readback.resize(len, 0);
+                let gl = context.gleam_gl_api();
+                gl.read_pixels_into_buffer(
+                    0,
+                    0,
+                    size.width as i32,
+                    size.height as i32,
+                    gleam::gl::RGBA,
+                    gleam::gl::UNSIGNED_BYTE,
+                    &mut self.readback,
+                );
+                if gl.get_error() == gleam::gl::NO_ERROR {
+                    let shared = self.frame_buffer.as_mut().is_some_and(|buf| {
+                        buf.publish_from_gl(self.page.id, size.width, size.height, &self.readback)
+                    });
+                    if !shared {
+                        let mut image = Vec::with_capacity(len);
+                        for row in (0..height).rev() {
+                            image.extend_from_slice(
+                                &self.readback[row * width * 4..(row + 1) * width * 4],
+                            );
+                        }
+                        packet(self.page.id, size.width, size.height, &image)?;
+                    }
+                    self.awaiting_frame = true;
                 }
-                self.awaiting_frame = true;
             }
             context.present();
         }
@@ -1084,13 +1169,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         config_dir: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
         ..servo::Opts::default()
     };
+    let remote = std::env::args().nth(1).as_deref() == Some("--remote");
     #[cfg(windows)]
     let mut preferences = font_preferences();
     #[cfg(not(windows))]
     let mut preferences = servo::Preferences::default();
-    preferences.dom_webgl2_enabled = true;
-    preferences.dom_webgpu_enabled = true;
-    let remote = std::env::args().nth(1).as_deref() == Some("--remote");
+    // 聊天卡片使用 2D canvas/SVG。WebGL2/WebGPU 仅在远程网页宿主中打开，
+    // 避免本地消息页面无条件进入额外的图形能力路径。
+    preferences.dom_webgl2_enabled = remote;
+    preferences.dom_webgpu_enabled = remote;
     preferences.dom_geolocation_enabled = remote;
     preferences.dom_notification_enabled = remote;
     preferences.accessibility_enabled = true;

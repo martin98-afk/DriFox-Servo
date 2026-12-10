@@ -54,6 +54,21 @@ impl FrameBuffer {
         super::publish_rows(view_id, width, height, self.generation, target, pixels);
         true
     }
+
+    pub fn publish_from_gl(
+        &mut self,
+        view_id: u32,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> bool {
+        if pixels.len() > self.capacity {
+            return false;
+        }
+        let target = unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), pixels.len()) };
+        super::publish_rows_from_gl(view_id, width, height, self.generation, target, pixels);
+        true
+    }
 }
 
 impl Drop for FrameBuffer {

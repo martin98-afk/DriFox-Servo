@@ -38,4 +38,12 @@ impl FrameBuffer {
         super::publish_rows(view, width, height, self.generation, target, pixels);
         true
     }
+
+    pub fn publish_from_gl(&mut self, view: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
+        let Some(target) = self.pixels.get_mut(..pixels.len()) else {
+            return false;
+        };
+        super::publish_rows_from_gl(view, width, height, self.generation, target, pixels);
+        true
+    }
 }
