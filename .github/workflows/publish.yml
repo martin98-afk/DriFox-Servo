@@ -50,7 +50,8 @@ jobs:
           set -euo pipefail
           run_id="${{ inputs.run_id }}"
           if [ -z "$run_id" ]; then
-            run_id=$(gh run list --workflow build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            # 取最近一次 completed 的构建：release job 失败不影响 build job 产出的 artifact。
+            run_id=$(gh run list --workflow build.yml --status completed --limit 1 --json databaseId --jq '.[0].databaseId')
           fi
           echo "value=$run_id" >> "$GITHUB_OUTPUT"
           echo "run: $run_id"
