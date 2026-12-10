@@ -1,0 +1,88 @@
+name: Publish release
+
+# 从一次已成功的构建 run 取三平台产物，补发/重发到 Release。
+# build.yml 在 tag 推送时会自动发；这里用于产物缺失时手动补齐，或改发布流程自检。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag（留空使用最近一个 tag）"
+        required: false
+      run_id:
+        description: "构建 run ID（留空使用最近一次成功的 Build Servo Host）"
+        required: false
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag=$(git describe --tags --abbrev=0)
+          fi
+          echo "value=$tag" >> "$GITHUB_OUTPUT"
+          echo "tag: $tag"
+
+      - name: Resolve build run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id="${{ inputs.run_id }}"
+          if [ -z "$run_id" ]; then
+            run_id=$(gh run list --workflow build.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          echo "value=$run_id" >> "$GITHUB_OUTPUT"
+          echo "run: $run_id"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          run-id: ${{ steps.run.outputs.value }}
+          github-token: ${{ github.token }}
+
+      - name: Collect binaries
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp dist/drifox-servo-host-windows-x86_64/drifox-servo-host.exe out/drifox-servo-host-windows-x86_64.exe
+          cp dist/drifox-servo-host-linux-x86_64/drifox-servo-host out/drifox-servo-host-linux-x86_64
+          cp dist/drifox-servo-host-macos-arm64/drifox-servo-host out/drifox-servo-host-macos-arm64
+          chmod +x out/drifox-servo-host-linux-x86_64 out/drifox-servo-host-macos-arm64
+          for f in out/*; do test -s "$f"; done
+          ls -lh out
+
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.value }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber
+          else
+            gh release create "$tag" out/* --title "DriFox Servo Host $tag" --generate-notes
+          fi
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          count=$(gh release view "$tag" --json assets --jq '[.assets[].name | select(startswith("drifox-servo-host-"))] | length')
+          test "$count" -eq 3

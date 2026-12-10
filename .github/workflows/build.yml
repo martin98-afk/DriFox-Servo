@@ -121,10 +121,20 @@ jobs:
           cp dist/drifox-servo-host-linux-x86_64/drifox-servo-host out/drifox-servo-host-linux-x86_64
           cp dist/drifox-servo-host-macos-arm64/drifox-servo-host out/drifox-servo-host-macos-arm64
           chmod +x out/drifox-servo-host-linux-x86_64 out/drifox-servo-host-macos-arm64
+          for f in out/*; do test -s "$f"; done
           ls -lh out
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: DriFox Servo Host ${{ github.ref_name }}
-          files: out/*
-          generate_release_notes: true
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber
+          else
+            gh release create "$tag" out/* --title "DriFox Servo Host $tag" --generate-notes
+          fi
+          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          count=$(gh release view "$tag" --json assets --jq '[.assets[].name | select(startswith("drifox-servo-host-"))] | length')
+          test "$count" -eq 3
