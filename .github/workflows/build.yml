@@ -130,11 +130,12 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ github.ref_name }}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" out/* --clobber
+          repo="${{ github.repository }}"
+          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber --repo "$repo"
           else
-            gh release create "$tag" out/* --title "DriFox Servo Host $tag" --generate-notes
+            gh release create "$tag" out/* --title "DriFox Servo Host $tag" --generate-notes --repo "$repo"
           fi
-          gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.size)"'
-          count=$(gh release view "$tag" --json assets --jq '[.assets[].name | select(startswith("drifox-servo-host-"))] | length')
+          gh release view "$tag" --repo "$repo" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+          count=$(gh release view "$tag" --repo "$repo" --json assets --jq '[.assets[].name | select(startswith("drifox-servo-host-"))] | length')
           test "$count" -eq 3
