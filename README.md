@@ -1,0 +1,96 @@
+# DriFox Servo Host
+
+DriFox 内部页面的 Servo 渲染进程。Qt 宿主通过 stdin/stdout 逐行 JSON 通信，画面经共享内存（Windows）或临时文件映射（Unix）回传。
+
+本仓库是 DriFox 主仓 `native/servo-host` 的发布镜像，只包含这一个 Rust crate，用于三平台构建与本地调试。
+
+## 结构
+
+```
+Cargo.toml           # crate 定义与依赖（servo =0.8.0）
+Cargo.lock
+src/main.rs          # 进程入口、命令表、事件循环
+src/controls.rs      # 表单控件状态
+src/location.rs      # 地址栏状态
+src/frame_buffer.rs  # Windows 共享内存帧缓冲
+src/unix_frame_buffer.rs
+vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
+```
+
+## 协议
+
+- 输入：stdin 每行一个 JSON 对象，`{"view_id": 0, "command": "...", ...}`，命令表见 `src/main.rs` 的 `Command` 枚举。
+- 输出：stdout 每行一个 JSON 事件，例如 `{"view_id":0,"event":"ready"}`。
+- 启动参数：`--remote`（外部网页模式，启用代理/地理位置/通知）、`--transparent`、`--shared`（多视图）。
+- 环境变量：`DRIFOX_SERVO_PROFILE`（存储目录）、`DRIFOX_SERVO_DEVTOOLS_PORT`（仅 `--remote`）。
+
+## 构建
+
+三平台都需要 Rust stable（edition 2024）。首次构建会从 `servo/mozjs` 的 GitHub Release 下载对应平台的预编译 SpiderMonkey 归档（15~90 MB）。
+
+### Windows
+
+- Visual Studio 2022 Build Tools（MSVC 工具链）
+- LLVM ≥ 19，设置 `LIBCLANG_PATH` 与 `CLANG_PATH`
+- curl 在 PATH（mozjs 下载用）
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin\libclang.dll"
+$env:CLANG_PATH = "C:\Program Files\LLVM\bin\clang.exe"
+$env:BINDGEN_EXTRA_CLANG_ARGS = "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+cargo build --release --locked -j 4
+```
+
+### Linux
+
+```bash
+sudo apt-get install -y --no-install-recommends \
+  build-essential pkg-config cmake ninja-build curl git \
+  clang libclang-dev llvm libssl-dev \
+  libfontconfig1-dev libharfbuzz-dev libunwind-dev liblzma-dev libdbus-1-dev \
+  libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libxshmfence-dev \
+  libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri mesa-common-dev \
+  python3 python3-venv
+cargo rustc --release --locked --bin drifox-servo-host -j 4 -- -C strip=symbols
+```
+
+需要视频解码时加 `--features media-gstreamer`，并额外安装 `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev`。
+
+### macOS
+
+Xcode Command Line Tools 即可，bindgen 使用系统 libclang。
+
+```bash
+cargo build --release --locked -j 3
+```
+
+## CI
+
+`.github/workflows/build.yml` 在三个 runner 上并行构建：
+
+| 产物名 | runner | 二进制 |
+|---|---|---|
+| `drifox-servo-host-windows-x86_64` | windows-latest | `drifox-servo-host.exe` |
+| `drifox-servo-host-linux-x86_64` | ubuntu-24.04 | `drifox-servo-host` |
+| `drifox-servo-host-macos-arm64` | macos-14 | `drifox-servo-host` |
+
+push 到 `main`、PR、手动 `workflow_dispatch` 都会触发。产物在 Actions 运行页的 Artifacts 区下载，保留 30 天。
+
+## 在 DriFox 里使用 CI 产物
+
+下载后按平台放到主仓：
+
+- Windows：`native/bin/drifox-servo-host.exe`
+- Linux / macOS：`native/bin/drifox-servo-host`（加可执行权限）
+
+或直接指向任意路径：
+
+```bash
+DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
+```
+
+主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## 同步
+
+主仓 `native/servo-host` 改动后，把 `Cargo.toml`、`Cargo.lock`、`src/`、`vendor/` 同步到本仓库，提交后 CI 重新出三平台产物。
