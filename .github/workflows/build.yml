@@ -64,6 +64,7 @@ jobs:
             libfontconfig1-dev libharfbuzz-dev libunwind-dev liblzma-dev libdbus-1-dev \
             libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libxshmfence-dev \
             libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri mesa-common-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
             python3 python3-venv
 
       - name: Build (Windows)
@@ -74,9 +75,11 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
         run: cargo build --release --locked -j ${{ matrix.jobs }}
 
+      # media-gstreamer 与主仓库 build.py 的 Linux 分支保持一致：
+      # 主程序发布包里 servo 宿主带视频解码，缺这个 feature 会让网页 <video> 失效。
       - name: Build (Linux)
         if: runner.os == 'Linux'
-        run: cargo rustc --release --locked --bin drifox-servo-host -j ${{ matrix.jobs }} -- -C strip=symbols
+        run: cargo rustc --release --locked --bin drifox-servo-host --features media-gstreamer -j ${{ matrix.jobs }} -- -C strip=symbols
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
