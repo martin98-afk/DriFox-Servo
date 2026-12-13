@@ -36,6 +36,14 @@ mod frame_buffer;
 mod frame_buffer;
 mod location;
 
+/// Python 侧的输入法组词阶段（与 servo 0.8 的 CompositionState 协议保持一致）。
+#[derive(Deserialize, Clone, Copy)]
+enum CompositionPhase {
+    Start,
+    Update,
+    End,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Command {
@@ -73,7 +81,7 @@ enum Command {
         value: Value,
     },
     Composition {
-        state: servo::CompositionState,
+        state: CompositionPhase,
         data: String,
     },
     SetTheme {
@@ -806,9 +814,13 @@ impl HostView {
             }
             Command::ControlReply { key, value } => page.controls.borrow_mut().answer(key, value),
             Command::Composition { state, data } => {
-                view.notify_input_event(InputEvent::Ime(servo::ImeEvent::Composition(
-                    servo::CompositionEvent { state, data },
-                )));
+                // Python 侧协议是 {state, data}；servo 0.9 起改用 ImeEvent 枚举。
+                let event = match state {
+                    CompositionPhase::Start => servo::ImeEvent::Update(String::new(), None),
+                    CompositionPhase::Update => servo::ImeEvent::Update(data, None),
+                    CompositionPhase::End => servo::ImeEvent::Commit(data),
+                };
+                view.notify_input_event(InputEvent::Ime(event));
             }
             Command::SetTheme { dark } => view.notify_theme_change(if dark {
                 servo::Theme::Dark
@@ -1047,6 +1059,7 @@ impl HostView {
                         mode: WheelMode::DeltaPixel,
                     },
                     DevicePoint::new(x, y).into(),
+                    Modifiers::empty(),
                 )));
             }
             Command::Key {
@@ -1166,7 +1179,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let opts = servo::Opts {
-        config_dir: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
+        storage_directory: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
         ..servo::Opts::default()
     };
     let remote = std::env::args().nth(1).as_deref() == Some("--remote");
@@ -1209,7 +1222,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         preferences.shell_background_color_rgba = [0.0; 4];
     }
     let builder = ServoBuilder::default().preferences(preferences);
-    if let Some(profile) = &opts.config_dir {
+    if let Some(profile) = &opts.storage_directory {
         for store in ["clientstorage", "cachestorage"] {
             std::fs::create_dir_all(profile.join(store).join("default_v1"))
                 .map_err(|e| format!("无法创建 Servo 存储目录 {}（{e}）", profile.display()))?;

@@ -45,6 +45,8 @@ impl Controls {
             }
             // 聊天卡片和浏览器已经提供各自的右键菜单。
             EmbedderControl::ContextMenu(_) => return,
+            // 原生 title 提示由页面自身渲染，宿主不接管。
+            EmbedderControl::Tooltip(_) => return,
         };
         self.next += 1;
         event["event"] = json!("control");
