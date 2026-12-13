@@ -1,1 +1,4 @@
 /target/
+# Cargo.lock 不纳入版本控制：servo 依赖官方 servo/servo main 分支，
+# 每次构建由 cargo 重新解析到 main 的最新 commit，保证拿到的永远是最新源码。
+/Cargo.lock
