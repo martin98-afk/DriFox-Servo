@@ -73,17 +73,17 @@ jobs:
           CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
           LIBCLANG_PATH: 'C:\Program Files\LLVM\bin\libclang.dll'
           BINDGEN_EXTRA_CLANG_ARGS: -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
-        run: cargo build --release --locked -j ${{ matrix.jobs }}
+        run: cargo build --release -j ${{ matrix.jobs }}
 
       # media-gstreamer 与主仓库 build.py 的 Linux 分支保持一致：
       # 主程序发布包里 servo 宿主带视频解码，缺这个 feature 会让网页 <video> 失效。
       - name: Build (Linux)
         if: runner.os == 'Linux'
-        run: cargo rustc --release --locked --bin drifox-servo-host --features media-gstreamer -j ${{ matrix.jobs }} -- -C strip=symbols
+        run: cargo rustc --release --bin drifox-servo-host --features media-gstreamer -j ${{ matrix.jobs }} -- -C strip=symbols
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
-        run: cargo build --release --locked -j ${{ matrix.jobs }}
+        run: cargo build --release -j ${{ matrix.jobs }}
 
       - name: Report artifact
         shell: bash
