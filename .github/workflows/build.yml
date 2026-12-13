@@ -38,6 +38,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # servo 以 path 依赖引入（../servo/components/servo）。
+      # 不走 git 依赖：cargo 会把整个 git 仓当 workspace 根扫描，
+      # 撞上 python/tidy/tests 里的故意非法清单（[lints] foo = true）直接报错。
+      # 浅克隆 main：每次构建拿最新源码，且只拉一层历史。
+      - name: Clone servo
+        run: git clone --depth 1 --branch main https://github.com/servo/servo ../servo
+
       - uses: dtolnay/rust-toolchain@stable
 
       # 只缓存 registry：servo 的 target 目录每平台 3 GB 以上，三平台全缓存会超 Actions 配额。
@@ -47,7 +54,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-reg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          # lock 不入库后 hashFiles 恒为空，缓存键固定为按平台的常量。
+          key: cargo-reg-${{ runner.os }}-v2
           restore-keys: cargo-reg-${{ runner.os }}-
 
       - name: Install LLVM (Windows)

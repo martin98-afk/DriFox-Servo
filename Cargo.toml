@@ -18,9 +18,12 @@ gleam = "0.15.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# servo：官方 servo/servo 的 main 分支，每次构建拉最新源码。
-# branch 而非 tag/release：需要 main 上的 ::placeholder 选区修复，正式版尚无。
-servo = { git = "https://github.com/servo/servo", branch = "main", default-features = false, features = ["bundled", "clipboard", "js_jit", "webgl", "webgpu", "subtlecrypto", "brotli-compression-stream", "devtools"] }
+# servo：官方 servo/servo main 源码，以 path 依赖引入。
+# 不用 git 依赖的原因：cargo 会把整个 git 仓库当作 workspace 根扫描，
+# 撞上 python/tidy/tests 里的故意非法清单（[lints] foo = true）直接报错。
+# path 依赖只解析目标 crate 及其 workspace，不扫全仓。
+# CI 会把仓库浅克隆到上一级目录的 servo/；本地构建需先做同样操作。
+servo = { path = "../servo/components/servo", default-features = false, features = ["bundled", "clipboard", "js_jit", "webgl", "webgpu", "subtlecrypto", "brotli-compression-stream", "devtools"] }
 url = { version = "2", features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
