@@ -17,7 +17,6 @@ surfman::declare_surfman!();
 
 use base64::Engine as _;
 use dpi::PhysicalSize;
-use gleam::gl::Gl;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::{
@@ -363,6 +362,15 @@ fn message(view_id: u32, value: Value) {
     }
 }
 
+/// servo 0.9 之后 Cursor 拆成 Named/Image 两类，Python 侧按名字映射 Qt 光标。
+fn cursor_shape(cursor: servo::Cursor) -> Value {
+    match cursor {
+        servo::Cursor::Named(named) => serde_json::to_value(named).unwrap_or(json!("Default")),
+        // 自定义图片光标没有对应的 Qt 形状，退回默认箭头。
+        servo::Cursor::Image(_) => json!("Default"),
+    }
+}
+
 #[derive(Default)]
 struct Page {
     id: u32,
@@ -494,7 +502,7 @@ impl WebViewDelegate for Page {
         }
     }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
-        message(self.id, json!({"event":"cursor","shape":cursor}));
+        message(self.id, json!({"event":"cursor","shape":cursor_shape(cursor)}));
     }
 
     fn notify_new_frame_ready(&self, _: WebView) {
@@ -546,7 +554,7 @@ impl WebViewDelegate for Page {
             }
             self.loading.set(false);
             // Servo 初始光标也是 Pointer；首次命中链接时可能没有变化通知。
-            message(self.id, json!({"event":"cursor","shape":view.cursor()}));
+            message(self.id, json!({"event":"cursor","shape":cursor_shape(view.cursor())}));
             let url = view.url();
             // 多页同时加载时 Complete 可能先于该页的 history 通知。
             if !self.remote
