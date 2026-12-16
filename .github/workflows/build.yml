@@ -41,9 +41,9 @@ jobs:
       # servo 以 path 依赖引入（../servo/components/servo）。
       # 不走 git 依赖：cargo 会把整个 git 仓当 workspace 根扫描，
       # 撞上 python/tidy/tests 里的故意非法清单（[lints] foo = true）直接报错。
-      # 浅克隆 main：每次构建拿最新源码，且只拉一层历史。
+      # 浅克隆 fork 的 main：每次构建拿最新源码与本地修复，只拉一层历史。
       - name: Clone servo
-        run: git clone --depth 1 --branch main https://github.com/servo/servo ../servo
+        run: git clone --depth 1 --branch main https://github.com/martin98-afk/servo ../servo
 
       - uses: dtolnay/rust-toolchain@stable
 
