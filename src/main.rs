@@ -273,6 +273,38 @@ fn packet(view_id: u32, width: u32, height: u32, bytes: &[u8]) -> io::Result<()>
     output.flush()
 }
 
+fn packet_rows(view_id: u32, width: u32, height: u32, pixels: &[u8]) -> io::Result<()> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::other("图像尺寸溢出"))?;
+    let image_bytes = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| io::Error::other("图像尺寸溢出"))?;
+    if pixels.len() < image_bytes {
+        return Err(io::Error::other("图像缓冲区不足"));
+    }
+    let mut output = OUTPUT
+        .get()
+        .expect("已初始化输出")
+        .lock()
+        .map_err(|_| io::Error::other("输出管道不可用"))?;
+    if view_id != 0 {
+        output.write_all(&view_id.to_le_bytes())?;
+    }
+    output.write_all(
+        &u32::try_from(image_bytes)
+            .map_err(io::Error::other)?
+            .to_le_bytes(),
+    )?;
+    output.write_all(&width.to_le_bytes())?;
+    output.write_all(&height.to_le_bytes())?;
+    for row in (0..height as usize).rev() {
+        let start = row * row_bytes;
+        output.write_all(&pixels[start..start + row_bytes])?;
+    }
+    output.flush()
+}
+
 // 保留完整的共享帧；Qt 可按变化的行更新，也可在切换视口时读取整幅。
 fn publish_rows(
     view: u32,
@@ -502,7 +534,10 @@ impl WebViewDelegate for Page {
         }
     }
     fn notify_cursor_changed(&self, _: WebView, cursor: servo::Cursor) {
-        message(self.id, json!({"event":"cursor","shape":cursor_shape(cursor)}));
+        message(
+            self.id,
+            json!({"event":"cursor","shape":cursor_shape(cursor)}),
+        );
     }
 
     fn notify_new_frame_ready(&self, _: WebView) {
@@ -554,7 +589,10 @@ impl WebViewDelegate for Page {
             }
             self.loading.set(false);
             // Servo 初始光标也是 Pointer；首次命中链接时可能没有变化通知。
-            message(self.id, json!({"event":"cursor","shape":cursor_shape(view.cursor())}));
+            message(
+                self.id,
+                json!({"event":"cursor","shape":cursor_shape(view.cursor())}),
+            );
             let url = view.url();
             // 多页同时加载时 Complete 可能先于该页的 history 通知。
             if !self.remote
@@ -780,9 +818,9 @@ impl HostView {
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
                 if paused {
-                    // 隐藏页面不会再读回像素。把软件 surface 缩到最小，释放暂停页
-                    // 持有的 swap-chain backing store；恢复时 Python 会先发送 resize，
-                    // 再解除暂停，因此不会改变可见页面的最终尺寸。
+                    // Hidden pages no longer need a full-size readback buffer or software
+                    // surface. Drop the duplicate CPU-side pixels to reduce tab memory.
+                    self.readback = Vec::new();
                     view.resize(PhysicalSize::new(1, 1));
                 }
                 // 隐藏视图让 Servo 停掉动画、把定时器下限降到 1s、display list 跳过绘制。
@@ -1127,13 +1165,7 @@ impl HostView {
                         buf.publish_from_gl(self.page.id, size.width, size.height, &self.readback)
                     });
                     if !shared {
-                        let mut image = Vec::with_capacity(len);
-                        for row in (0..height).rev() {
-                            image.extend_from_slice(
-                                &self.readback[row * width * 4..(row + 1) * width * 4],
-                            );
-                        }
-                        packet(self.page.id, size.width, size.height, &image)?;
+                        packet_rows(self.page.id, size.width, size.height, &self.readback)?;
                     }
                     self.awaiting_frame = true;
                 }
