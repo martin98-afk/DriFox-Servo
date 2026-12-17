@@ -95,6 +95,11 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.6
+
+- 新增 favicon 变更事件通知：通过 `notify_favicon_changed` 将图标尺寸、像素格式与 base64 数据发给前端，无图标时发送 empty 标记（网页 tab 显示站点自身图标）。
+- select 控制事件新增 `rect` 字段，传递控件坐标与尺寸供前端定位页面内下拉浮层。
+
 ## v0.9.5
 
 - 修复 WGL 下 WebGL 上下文创建/销毁时未切换当前 GL context 导致 DX 锁/解锁失败、surface 未销毁 panic 的问题（表现为 WebGL 页面空白、刷新出现 `Send failed (Disconnected)`）。
