@@ -305,7 +305,7 @@ fn packet_rows(view_id: u32, width: u32, height: u32, pixels: &[u8]) -> io::Resu
     output.flush()
 }
 
-// 保留完整的共享帧；Qt 可按变化的行更新，也可在切换视口时读取整幅。
+// 保留完整的共享帧；Qt 可按变化的矩形更新，也可在切换视口时读取整幅。
 fn publish_rows(
     view: u32,
     width: u32,
@@ -328,10 +328,34 @@ fn publish_rows(
     {
         end -= 1;
     }
-    target[first * stride..end * stride].copy_from_slice(&pixels[first * stride..end * stride]);
+    let mut first_col = 0;
+    'find_first_col: while first_col < width as usize {
+        for row in first..end {
+            let offset = row * stride + first_col * 4;
+            if target[offset..offset + 4] != pixels[offset..offset + 4] {
+                break 'find_first_col;
+            }
+        }
+        first_col += 1;
+    }
+    let mut end_col = width as usize;
+    'find_end_col: while end_col > first_col {
+        for row in first..end {
+            let offset = row * stride + (end_col - 1) * 4;
+            if target[offset..offset + 4] != pixels[offset..offset + 4] {
+                break 'find_end_col;
+            }
+        }
+        end_col -= 1;
+    }
+    for row in first..end {
+        let start = row * stride + first_col * 4;
+        let finish = row * stride + end_col * 4;
+        target[start..finish].copy_from_slice(&pixels[start..finish]);
+    }
     message(
         view,
-        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end}),
+        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end,"first_col":first_col,"end_col":end_col}),
     );
 }
 
@@ -360,20 +384,58 @@ fn publish_rows_from_gl(
     {
         end -= 1;
     }
+    let mut first_col = 0;
+    'find_first_col: while first_col < width as usize {
+        for row in first..end {
+            let source_row = height as usize - row - 1;
+            let target_offset = row * stride + first_col * 4;
+            let source_offset = source_row * stride + first_col * 4;
+            if target[target_offset..target_offset + 4] != pixels[source_offset..source_offset + 4]
+            {
+                break 'find_first_col;
+            }
+        }
+        first_col += 1;
+    }
+    let mut end_col = width as usize;
+    'find_end_col: while end_col > first_col {
+        for row in first..end {
+            let source_row = height as usize - row - 1;
+            let target_offset = row * stride + (end_col - 1) * 4;
+            let source_offset = source_row * stride + (end_col - 1) * 4;
+            if target[target_offset..target_offset + 4] != pixels[source_offset..source_offset + 4]
+            {
+                break 'find_end_col;
+            }
+        }
+        end_col -= 1;
+    }
     for row in first..end {
         let source_row = height as usize - row - 1;
-        target[row * stride..(row + 1) * stride]
-            .copy_from_slice(&pixels[source_row * stride..(source_row + 1) * stride]);
+        let target_start = row * stride + first_col * 4;
+        let target_end = row * stride + end_col * 4;
+        let source_start = source_row * stride + first_col * 4;
+        let source_end = source_row * stride + end_col * 4;
+        target[target_start..target_end].copy_from_slice(&pixels[source_start..source_end]);
     }
     message(
         view,
-        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end}),
+        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end,"first_col":first_col,"end_col":end_col}),
     );
+}
+
+#[cfg(test)]
+fn initialize_test_output() {
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let _ = OUTPUT.get_or_init(|| {
+        std::sync::Mutex::new(std::fs::File::create(sink).expect("test output sink"))
+    });
 }
 
 #[cfg(test)]
 #[test]
 fn publish_rows_from_gl_flips_rows_without_changing_pixels() {
+    initialize_test_output();
     let mut target = vec![0; 3 * 2 * 4];
     let pixels = [
         2, 2, 2, 255, 2, 2, 2, 255, 1, 1, 1, 255, 1, 1, 1, 255, 0, 0, 0, 255, 0, 0, 0, 255,
@@ -385,6 +447,20 @@ fn publish_rows_from_gl_flips_rows_without_changing_pixels() {
             0, 0, 0, 255, 0, 0, 0, 255, 1, 1, 1, 255, 1, 1, 1, 255, 2, 2, 2, 255, 2, 2, 2, 255,
         ]
     );
+}
+
+fn should_release_readback_capacity(capacity: usize, requested: usize) -> bool {
+    capacity >= 1024 * 1024 && requested.saturating_mul(2) <= capacity
+}
+
+#[cfg(test)]
+#[test]
+fn readback_capacity_is_released_after_a_large_surface_shrink() {
+    let mib = 1024 * 1024;
+    assert!(should_release_readback_capacity(48 * mib, 24 * mib));
+    assert!(should_release_readback_capacity(48 * mib, 20 * mib));
+    assert!(!should_release_readback_capacity(48 * mib, 32 * mib));
+    assert!(!should_release_readback_capacity(512 * 1024, 128 * 1024));
 }
 
 fn message(view_id: u32, value: Value) {
@@ -818,9 +894,11 @@ impl HostView {
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
                 if paused {
-                    // Hidden pages no longer need a full-size readback buffer or software
-                    // surface. Drop the duplicate CPU-side pixels to reduce tab memory.
+                    // Hidden pages no longer need a full-size readback buffer, frame map, or
+                    // software surface. Drop their CPU-side pixel storage immediately.
+                    self.awaiting_frame = false;
                     self.readback = Vec::new();
+                    self.frame_buffer = None;
                     view.resize(PhysicalSize::new(1, 1));
                 }
                 // 隐藏视图让 Servo 停掉动画、把定时器下限降到 1s、display list 跳过绘制。
@@ -1007,6 +1085,12 @@ impl HostView {
                     || scale <= 0.0
                 {
                     return Err("Invalid viewport".into());
+                }
+                let required = width as usize * height as usize * 4;
+                if should_release_readback_capacity(self.readback.capacity(), required) {
+                    // Vec::resize keeps its old capacity on smaller viewports. Release a
+                    // high-water allocation once it is at least twice the current frame.
+                    self.readback = Vec::new();
                 }
                 view.set_hidpi_scale_factor(euclid::Scale::new(scale));
                 view.resize(PhysicalSize::new(width, height));

@@ -95,6 +95,18 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.4
+
+- 隐藏暂停页面时释放其共享帧映射和 GPU 读回缓冲，并缩小渲染 surface。
+- 视口大幅缩小时释放高水位读回分配。
+- 帧事件携带变化矩形边界，减少无变化像素的复制和 Qt 更新。
+
+## 帧缓冲内存管理
+
+共享帧映射按视口 RGBA 像素所需的字节数分配，最大仍为每视图 128 MiB。暂停页面会释放映射与 GPU 读回缓冲，并将渲染 surface 缩至 1 × 1。恢复时主程序先下发当前映射和视口，再解除暂停。视口收缩到旧读回容量的一半或更小时，宿主会丢弃高水位分配并按当前帧重建。
+
+共享帧事件额外包含变化矩形的首尾行列，Qt 只复制和更新这一区域，完整图像与颜色输出保持一致。这些调整不改变帧回执和 RGBA 输出。进程 RSS 与 phys_footprint 的变化需在目标平台上单独测量。
+
 ## 同步
 
 主仓 `native/servo-host` 改动后，把 `Cargo.toml`、`Cargo.lock`、`src/`、`vendor/` 同步到本仓库，提交后 CI 重新出三平台产物。
