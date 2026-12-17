@@ -31,8 +31,10 @@ impl Controls {
                 json!({"kind":"color","color":picker.current_color()})
             }
             EmbedderControl::SelectElement(select) => {
+                let rect = select.position();
                 json!({"kind":"select","options":select.options(),
-                "selected":select.selected_options(),"multiple":select.allow_select_multiple()})
+                "selected":select.selected_options(),"multiple":select.allow_select_multiple(),
+                "rect":[rect.min.x, rect.min.y, rect.width(), rect.height()]})
             }
             EmbedderControl::SimpleDialog(SimpleDialog::Alert(d)) => {
                 json!({"kind":"alert","text":d.message()})
