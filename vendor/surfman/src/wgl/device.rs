@@ -679,9 +679,20 @@ impl Device {
 
         let is_current = self.context_is_current(context);
 
+        // DXLockObjectsNV needs a current GL context. Temporarily make this context
+        // current when it is not already, restoring the previous context afterwards.
+        let context_guard = if is_current {
+            None
+        } else {
+            match self.temporarily_make_context_current(context) {
+                Ok(guard) => Some(guard),
+                Err(error) => return Err((error, surface)),
+            }
+        };
         if let Err(error) = self.lock_surface(&surface) {
             return Err((error, surface));
         }
+        drop(context_guard);
         context.framebuffer = Framebuffer::Surface(surface);
 
         if is_current {
@@ -702,6 +713,19 @@ impl Device {
     ) -> Result<Option<Surface>, Error> {
         match mem::replace(&mut context.framebuffer, Framebuffer::None) {
             Framebuffer::Surface(surface) => {
+                // DXUnlockObjectsNV needs a current GL context. Temporarily make this
+                // context current when it is not already, restoring the previous one.
+                let _guard = if self.context_is_current(context) {
+                    None
+                } else {
+                    match self.temporarily_make_context_current(context) {
+                        Ok(guard) => Some(guard),
+                        Err(error) => {
+                            context.framebuffer = Framebuffer::Surface(surface);
+                            return Err(error);
+                        },
+                    }
+                };
                 self.unlock_surface(&surface);
                 Ok(Some(surface))
             }
