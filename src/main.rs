@@ -1335,6 +1335,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     preferences.dom_webgpu_enabled = remote;
     preferences.dom_geolocation_enabled = remote;
     preferences.dom_notification_enabled = remote;
+    // Servo 已实现 IntersectionObserver，但默认关闭；GitHub 等站点依赖它加载懒加载区块。
+    preferences.dom_intersection_observer_enabled = true;
     preferences.accessibility_enabled = true;
     let debug_port = if remote {
         std::env::var("DRIFOX_SERVO_DEVTOOLS_PORT")
