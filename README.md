@@ -95,6 +95,12 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.5
+
+- 修复 WGL 下 WebGL 上下文创建/销毁时未切换当前 GL context 导致 DX 锁/解锁失败、surface 未销毁 panic 的问题（表现为 WebGL 页面空白、刷新出现 `Send failed (Disconnected)`）。
+- 初始 surface 绑定失败时销毁 surface，避免 Drop panic 杀死 WebGL 线程。
+- 同步官方 servo 最新更新（含 SVG 字体缓存采用官方 `FontDataAndIndex` 实现等）。
+
 ## v0.9.4
 
 - 隐藏暂停页面时释放其共享帧映射和 GPU 读回缓冲，并缩小渲染 surface。
