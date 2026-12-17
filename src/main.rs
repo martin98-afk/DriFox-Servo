@@ -592,6 +592,24 @@ impl WebViewDelegate for Page {
     fn notify_media_session_event(&self, _: WebView, event: servo::MediaSessionEvent) {
         message(self.id, json!({"event":"media_session","value":event}));
     }
+    fn notify_favicon_changed(&self, view: WebView) {
+        let Some(image) = view.favicon() else {
+            message(self.id, json!({"event":"favicon","empty":true}));
+            return;
+        };
+        let format = match image.format {
+            servo::PixelFormat::K8 => "k8",
+            servo::PixelFormat::KA8 => "ka8",
+            servo::PixelFormat::RGB8 => "rgb8",
+            servo::PixelFormat::RGBA8 => "rgba8",
+            servo::PixelFormat::BGRA8 => "bgra8",
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(image.data());
+        message(
+            self.id,
+            json!({"event":"favicon","width":image.width,"height":image.height,"format":format,"data":data}),
+        );
+    }
     fn notify_fullscreen_state_changed(&self, _: WebView, fullscreen: bool) {
         message(self.id, json!({"event":"fullscreen","value":fullscreen}));
     }
