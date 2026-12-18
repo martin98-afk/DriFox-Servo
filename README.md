@@ -95,6 +95,8 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.8
+- 修复 GIF 解码：宽容处理使用 TIFF 风格 LZW 码宽切换的 GIF 流（Chromium 等浏览器可正常显示的流），并支持帧合成、透明索引、隔行扫描与循环次数。
 ## v0.9.7
 - 同步官方 servo main 最新修复：布局 `writing-mode` 与行内流、WebGL 模板缓冲校验、`<details>` 与 radio 组更新、ServiceWorker `/fetch` 等。
 - SVG 图片支持 CSS/SMIL 声明式动画，修复 CSS 值分割嵌套块并加固动画解析与字体族规范化。
