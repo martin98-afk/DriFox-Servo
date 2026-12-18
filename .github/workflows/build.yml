@@ -147,6 +147,10 @@ jobs:
           else
             gh release create "$tag" out/* --title "DriFox Servo Host $tag" --generate-notes --repo "$repo"
           fi
+          # tag 被移动后 GitHub 会把原 Release 转成 draft，上传资产后需显式发布。
+          if [ "$(gh release view "$tag" --repo "$repo" --json isDraft --jq '.isDraft')" = "true" ]; then
+            gh release edit "$tag" --draft=false --repo "$repo"
+          fi
           gh release view "$tag" --repo "$repo" --json assets --jq '.assets[] | "\(.name) \(.size)"'
           count=$(gh release view "$tag" --repo "$repo" --json assets --jq '[.assets[].name | select(startswith("drifox-servo-host-"))] | length')
           test "$count" -eq 3
