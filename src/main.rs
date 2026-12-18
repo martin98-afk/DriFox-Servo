@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! DriFox 内部页面的 Servo 渲染进程。仅通过父进程管道接收输入和返回画面。
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::io::{self, BufRead, Write};
 use std::rc::{Rc, Weak};
@@ -10,7 +10,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 surfman::declare_surfman!();
@@ -149,6 +149,7 @@ enum Command {
     Move {
         x: f32,
         y: f32,
+        movement: Option<(i32, i32)>,
     },
     Button {
         x: f32,
@@ -164,6 +165,8 @@ enum Command {
     },
     Key {
         key: String,
+        code: Option<String>,
+        paste_text: Option<String>,
         down: bool,
         repeat: bool,
         ctrl: bool,
@@ -221,6 +224,210 @@ impl EventLoopWaker for Waker {
 
 // 长度、像素宽、像素高均为小端 u32。控制消息宽高为零，图像是紧密 RGBA8。
 static OUTPUT: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
+const CONSOLE_QUEUE_CAPACITY: usize = 128;
+const CONSOLE_TEXT_LIMIT: usize = 4096;
+
+fn redact_sensitive_console_text(text: &str) -> String {
+    const KEYS: &[&str] = &[
+        "access_token",
+        "accesstoken",
+        "refresh_token",
+        "refreshtoken",
+        "authorization",
+        "api_key",
+        "apikey",
+        "auth_token",
+        "authtoken",
+        "client_secret",
+        "private_key",
+        "password",
+        "passwd",
+        "secret",
+        "session",
+        "cookie",
+        "email",
+        "token",
+        "otp",
+    ];
+
+    let mut sanitized = text.to_owned();
+    for key in KEYS {
+        let mut cursor = 0;
+        loop {
+            let lower = sanitized.to_ascii_lowercase();
+            let Some(relative) = lower.get(cursor..).and_then(|tail| tail.find(key)) else {
+                break;
+            };
+            let start = cursor + relative;
+            let end = start + key.len();
+            let bytes = sanitized.as_bytes();
+            let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            if (start > 0 && is_word(bytes[start - 1]))
+                || (end < bytes.len() && is_word(bytes[end]))
+            {
+                cursor = end;
+                continue;
+            }
+            let mut value_start = end;
+            while value_start < bytes.len()
+                && (bytes[value_start].is_ascii_whitespace() || bytes[value_start] == b'"')
+            {
+                value_start += 1;
+            }
+            if value_start >= bytes.len() || !matches!(bytes[value_start], b'=' | b':') {
+                cursor = end;
+                continue;
+            }
+            value_start += 1;
+            while value_start < bytes.len()
+                && (bytes[value_start].is_ascii_whitespace()
+                    || matches!(bytes[value_start], b'"' | b'\''))
+            {
+                value_start += 1;
+            }
+            if value_start >= bytes.len() {
+                break;
+            }
+            let quote = if value_start > 0 && matches!(bytes[value_start - 1], b'"' | b'\'') {
+                bytes[value_start - 1]
+            } else {
+                0
+            };
+            let value_end = if quote != 0 {
+                sanitized[value_start..]
+                    .as_bytes()
+                    .iter()
+                    .position(|byte| *byte == quote)
+                    .map_or(bytes.len(), |offset| value_start + offset)
+            } else if *key == "authorization" {
+                sanitized[value_start..]
+                    .as_bytes()
+                    .iter()
+                    .position(|byte| matches!(*byte, b',' | b';' | b'\n' | b'\r' | b'}' | b']'))
+                    .map_or(bytes.len(), |offset| value_start + offset)
+            } else {
+                sanitized[value_start..]
+                    .as_bytes()
+                    .iter()
+                    .position(|byte| {
+                        matches!(
+                            *byte,
+                            b'&' | b',' | b';' | b' ' | b'\n' | b'\r' | b'}' | b']' | b')'
+                        )
+                    })
+                    .map_or(bytes.len(), |offset| value_start + offset)
+            };
+            if value_end == value_start {
+                cursor = end;
+                continue;
+            }
+            sanitized.replace_range(value_start..value_end, "[REDACTED]");
+            cursor = value_start + "[REDACTED]".len();
+        }
+    }
+
+    let lower = sanitized.to_ascii_lowercase();
+    if let Some(start) = lower.find("bearer ") {
+        let value_start = start + "bearer ".len();
+        let value_end = sanitized[value_start..]
+            .as_bytes()
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .map_or(sanitized.len(), |offset| value_start + offset);
+        if value_start < value_end {
+            sanitized.replace_range(value_start..value_end, "[REDACTED]");
+        }
+    }
+    sanitized.chars().take(CONSOLE_TEXT_LIMIT).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramePublish {
+    Unavailable,
+    Unchanged,
+    Published {
+        first_row: usize,
+        end_row: usize,
+        first_col: usize,
+        end_col: usize,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+struct FrameSample {
+    servo_paint_ns: u64,
+    readback_ns: u64,
+    dirty_compare_ns: u64,
+    ipc_send_ns: u64,
+    dirty_rows: u64,
+    dirty_pixels: u64,
+}
+
+struct FrameMetrics {
+    enabled: bool,
+    unchanged_frames: u64,
+    samples: Vec<FrameSample>,
+}
+
+impl FrameMetrics {
+    fn new() -> Self {
+        let enabled = std::env::var("DRIFOX_SERVO_FRAME_METRICS")
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+        Self {
+            enabled,
+            unchanged_frames: 0,
+            samples: Vec::with_capacity(120),
+        }
+    }
+
+    fn record_unchanged(&mut self) {
+        if self.enabled {
+            self.unchanged_frames += 1;
+        }
+    }
+
+    fn record(&mut self, view_id: u32, sample: FrameSample) -> Option<Value> {
+        if !self.enabled {
+            return None;
+        }
+        self.samples.push(sample);
+        if self.samples.len() < 120 {
+            return None;
+        }
+
+        let summary = |mut values: Vec<u64>| {
+            values.sort_unstable();
+            let total = values.iter().sum::<u64>();
+            json!({
+                "avg_us": total / values.len() as u64 / 1_000,
+                "p95_us": values[(values.len() - 1) * 95 / 100] / 1_000,
+                "max_us": values[values.len() - 1] / 1_000,
+            })
+        };
+        let samples = std::mem::take(&mut self.samples);
+        let unchanged_frames = std::mem::take(&mut self.unchanged_frames);
+        Some(json!({
+            "event": "frame_metrics",
+            "view_id": view_id,
+            "frames": samples.len(),
+            "unchanged_frames": unchanged_frames,
+            "servo_paint": summary(samples.iter().map(|s| s.servo_paint_ns).collect()),
+            "gpu_readback": summary(samples.iter().map(|s| s.readback_ns).collect()),
+            "dirty_compare_and_copy": summary(samples.iter().map(|s| s.dirty_compare_ns).collect()),
+            "ipc_write_and_flush": summary(samples.iter().map(|s| s.ipc_send_ns).collect()),
+            "dirty_rows_avg": samples.iter().map(|s| s.dirty_rows).sum::<u64>() / samples.len() as u64,
+            "dirty_pixels_avg": samples.iter().map(|s| s.dirty_pixels).sum::<u64>() / samples.len() as u64,
+        }))
+    }
+}
+
+fn unix_time_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
 
 fn init_output() -> io::Result<()> {
     // 引擎及 DevTools 的文本日志不能混入 Qt 的二进制帧协议。
@@ -359,69 +566,78 @@ fn publish_rows(
     );
 }
 
-// GL returns rows from bottom to top. Compare and publish them in display order so the
-// readback buffer can be reused without a separate full-frame vertical flip.
-fn publish_rows_from_gl(
-    view: u32,
+// GL returns rows from bottom to top. Compare and publish a display-order dirty rectangle so
+// the readback buffer can be reused without a separate full-frame vertical flip.
+fn changed_rect_from_gl(
     width: u32,
     height: u32,
-    generation: u64,
     target: &mut [u8],
     pixels: &[u8],
-) {
-    let stride = width as usize * 4;
-    let mut first = 0;
-    let mut end = height as usize;
-    while first < end
-        && target[first * stride..(first + 1) * stride]
-            == pixels[(end - first - 1) * stride..(end - first) * stride]
+    force_full: bool,
+) -> Result<Option<(usize, usize, usize, usize)>, ()> {
+    let stride = (width as usize).checked_mul(4).ok_or(())?;
+    let image_bytes = stride.checked_mul(height as usize).ok_or(())?;
+    if target.len() < image_bytes || pixels.len() < image_bytes {
+        return Err(());
+    }
+    let mut first_row = 0;
+    let mut end_row = height as usize;
+    while !force_full
+        && first_row < end_row
+        && target[first_row * stride..(first_row + 1) * stride]
+            == pixels
+                [(height as usize - first_row - 1) * stride..(height as usize - first_row) * stride]
     {
-        first += 1;
+        first_row += 1;
     }
-    while end > first
-        && target[(end - 1) * stride..end * stride]
-            == pixels[(height as usize - end) * stride..(height as usize - end + 1) * stride]
+    while !force_full
+        && end_row > first_row
+        && target[(end_row - 1) * stride..end_row * stride]
+            == pixels
+                [(height as usize - end_row) * stride..(height as usize - end_row + 1) * stride]
     {
-        end -= 1;
+        end_row -= 1;
     }
-    let mut first_col = 0;
-    'find_first_col: while first_col < width as usize {
-        for row in first..end {
+    if first_row == end_row {
+        return Ok(None);
+    }
+    let (mut first_col, mut end_col) = (width as usize, 0);
+    if force_full {
+        first_col = 0;
+        end_col = width as usize;
+    } else {
+        for row in first_row..end_row {
             let source_row = height as usize - row - 1;
-            let target_offset = row * stride + first_col * 4;
-            let source_offset = source_row * stride + first_col * 4;
-            if target[target_offset..target_offset + 4] != pixels[source_offset..source_offset + 4]
+            let target_row = &target[row * stride..(row + 1) * stride];
+            let source_row = &pixels[source_row * stride..(source_row + 1) * stride];
+            let mut row_first_col = 0;
+            while row_first_col < width as usize
+                && target_row[row_first_col * 4..(row_first_col + 1) * 4]
+                    == source_row[row_first_col * 4..(row_first_col + 1) * 4]
             {
-                break 'find_first_col;
+                row_first_col += 1;
             }
-        }
-        first_col += 1;
-    }
-    let mut end_col = width as usize;
-    'find_end_col: while end_col > first_col {
-        for row in first..end {
-            let source_row = height as usize - row - 1;
-            let target_offset = row * stride + (end_col - 1) * 4;
-            let source_offset = source_row * stride + (end_col - 1) * 4;
-            if target[target_offset..target_offset + 4] != pixels[source_offset..source_offset + 4]
+            let mut row_end_col = width as usize;
+            while row_end_col > row_first_col
+                && target_row[(row_end_col - 1) * 4..row_end_col * 4]
+                    == source_row[(row_end_col - 1) * 4..row_end_col * 4]
             {
-                break 'find_end_col;
+                row_end_col -= 1;
             }
+            first_col = first_col.min(row_first_col);
+            end_col = end_col.max(row_end_col);
         }
-        end_col -= 1;
     }
-    for row in first..end {
+    if first_col == end_col {
+        return Ok(None);
+    }
+    for row in first_row..end_row {
         let source_row = height as usize - row - 1;
-        let target_start = row * stride + first_col * 4;
-        let target_end = row * stride + end_col * 4;
-        let source_start = source_row * stride + first_col * 4;
-        let source_end = source_row * stride + end_col * 4;
-        target[target_start..target_end].copy_from_slice(&pixels[source_start..source_end]);
+        target[row * stride + first_col * 4..row * stride + end_col * 4].copy_from_slice(
+            &pixels[source_row * stride + first_col * 4..source_row * stride + end_col * 4],
+        );
     }
-    message(
-        view,
-        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end,"first_col":first_col,"end_col":end_col}),
-    );
+    Ok(Some((first_row, end_row, first_col, end_col)))
 }
 
 #[cfg(test)]
@@ -440,7 +656,10 @@ fn publish_rows_from_gl_flips_rows_without_changing_pixels() {
     let pixels = [
         2, 2, 2, 255, 2, 2, 2, 255, 1, 1, 1, 255, 1, 1, 1, 255, 0, 0, 0, 255, 0, 0, 0, 255,
     ];
-    publish_rows_from_gl(0, 2, 3, 1, &mut target, &pixels);
+    assert_eq!(
+        changed_rect_from_gl(2, 3, &mut target, &pixels, true),
+        Ok(Some((0, 3, 0, 2)))
+    );
     assert_eq!(
         target,
         [
@@ -455,12 +674,87 @@ fn should_release_readback_capacity(capacity: usize, requested: usize) -> bool {
 
 #[cfg(test)]
 #[test]
+fn unchanged_frames_are_suppressed_after_the_initial_full_frame() {
+    let mut target = vec![0; 3 * 2 * 4];
+    let pixels = vec![0; target.len()];
+    assert_eq!(
+        changed_rect_from_gl(2, 3, &mut target, &pixels, true),
+        Ok(Some((0, 3, 0, 2)))
+    );
+    assert_eq!(
+        changed_rect_from_gl(2, 3, &mut target, &pixels, false),
+        Ok(None)
+    );
+
+    let stride = 2 * 4;
+    let mut changed = pixels;
+    changed[stride..2 * stride].fill(7);
+    assert_eq!(
+        changed_rect_from_gl(2, 3, &mut target, &changed, false),
+        Ok(Some((1, 2, 0, 2)))
+    );
+    assert_eq!(&target[stride..2 * stride], &changed[stride..2 * stride]);
+}
+
+#[cfg(test)]
+#[test]
 fn readback_capacity_is_released_after_a_large_surface_shrink() {
     let mib = 1024 * 1024;
     assert!(should_release_readback_capacity(48 * mib, 24 * mib));
     assert!(should_release_readback_capacity(48 * mib, 20 * mib));
     assert!(!should_release_readback_capacity(48 * mib, 32 * mib));
     assert!(!should_release_readback_capacity(512 * 1024, 128 * 1024));
+}
+
+#[cfg(test)]
+#[test]
+fn console_stream_redacts_sensitive_fields_and_bearer_tokens() {
+    assert_eq!(
+        redact_sensitive_console_text(
+            r#"{"email":"person@example.com","access_token":"abc123","safe":"ok"} Bearer xyz987"#
+        ),
+        r#"{"email":"[REDACTED]","access_token":"[REDACTED]","safe":"ok"} Bearer [REDACTED]"#
+    );
+    let sanitized = redact_sensitive_console_text(
+        r#"{"refreshToken":"rt-456","apiKey":"key-123"} Authorization: Basic dXNlcjpwYXNz"#,
+    );
+    assert!(!sanitized.contains("rt-456"));
+    assert!(!sanitized.contains("key-123"));
+    assert!(!sanitized.contains("dXNlcjpwYXNz"));
+}
+
+#[cfg(test)]
+#[test]
+fn console_stream_is_bounded_and_reports_dropped_events() {
+    let page = Page {
+        id: 7,
+        ..Page::default()
+    };
+    page.inspecting.set(true);
+    for index in 0..=CONSOLE_QUEUE_CAPACITY {
+        page.queue_console_event(servo::ConsoleLogLevel::Log, &index.to_string());
+    }
+    let batch = page.take_console_events().expect("queued console events");
+    assert_eq!(batch["view_id"], 7);
+    assert_eq!(
+        batch["events"].as_array().unwrap().len(),
+        CONSOLE_QUEUE_CAPACITY
+    );
+    assert_eq!(batch["dropped"], 1);
+    assert_eq!(batch["events"][0]["text"], "1");
+}
+
+#[cfg(test)]
+#[test]
+fn dirty_rectangle_reuses_unchanged_columns() {
+    let mut target = vec![0; 3 * 4 * 4];
+    let mut pixels = vec![0; target.len()];
+    pixels[(4 + 1) * 4..(4 + 2) * 4].fill(9);
+    assert_eq!(
+        changed_rect_from_gl(4, 3, &mut target, &pixels, false),
+        Ok(Some((1, 1 + 1, 1, 2)))
+    );
+    assert_eq!(&target[(4 + 1) * 4..(4 + 2) * 4], &[9, 9, 9, 9]);
 }
 
 fn message(view_id: u32, value: Value) {
@@ -494,6 +788,8 @@ struct Page {
     popups: Rc<RefCell<Vec<WebView>>>,
     controls: RefCell<controls::Controls>,
     inspecting: Cell<bool>,
+    console_events: RefCell<VecDeque<Value>>,
+    console_events_dropped: Cell<u64>,
     screen: Cell<Option<servo::ScreenGeometry>>,
     location: Rc<location::Location>,
 }
@@ -501,6 +797,47 @@ struct PopupPage {
     parent: u32,
     pending: Weak<RefCell<Vec<WebView>>>,
 }
+
+impl Page {
+    fn queue_console_event(&self, level: servo::ConsoleLogLevel, text: &str) {
+        if !self.inspecting.get() {
+            return;
+        }
+        let mut queue = self.console_events.borrow_mut();
+        if queue.len() == CONSOLE_QUEUE_CAPACITY {
+            queue.pop_front();
+            self.console_events_dropped
+                .set(self.console_events_dropped.get().saturating_add(1));
+        }
+        let bounded_text: String = text.chars().take(CONSOLE_TEXT_LIMIT).collect();
+        queue.push_back(json!({
+            "timestamp_ms": unix_time_ns() / 1_000_000,
+            "level": format!("{level:?}"),
+            "text": redact_sensitive_console_text(&bounded_text),
+        }));
+    }
+
+    fn take_console_events(&self) -> Option<Value> {
+        if !self.inspecting.get() {
+            self.console_events.borrow_mut().clear();
+            self.console_events_dropped.set(0);
+            return None;
+        }
+        let mut queue = self.console_events.borrow_mut();
+        if queue.is_empty() {
+            return None;
+        }
+        let events: Vec<_> = queue.drain(..).collect();
+        let dropped = self.console_events_dropped.replace(0);
+        Some(json!({
+            "event": "console_events",
+            "view_id": self.id,
+            "events": events,
+            "dropped": dropped,
+        }))
+    }
+}
+
 impl WebViewDelegate for PopupPage {
     fn request_navigation(&self, view: WebView, request: NavigationRequest) {
         if request.url.as_str() == "about:blank" {
@@ -610,6 +947,9 @@ impl WebViewDelegate for Page {
             json!({"event":"favicon","width":image.width,"height":image.height,"format":format,"data":data}),
         );
     }
+    fn notify_pointer_lock_changed(&self, _: WebView, locked: bool) {
+        message(self.id, json!({"event":"pointer_lock","value":locked}));
+    }
     fn notify_fullscreen_state_changed(&self, _: WebView, fullscreen: bool) {
         message(self.id, json!({"event":"fullscreen","value":fullscreen}));
     }
@@ -706,12 +1046,7 @@ impl WebViewDelegate for Page {
     }
 
     fn show_console_message(&self, _: WebView, level: servo::ConsoleLogLevel, text: String) {
-        if self.inspecting.get() {
-            message(
-                self.id,
-                json!({"event":"diagnostic","level":format!("{level:?}"),"text":text}),
-            );
-        }
+        self.queue_console_event(level, &text);
         if !self.remote {
             message(self.id, json!({"event":"console", "text":text}));
         }
@@ -811,6 +1146,7 @@ struct HostView {
     awaiting_frame: bool,
     frame_buffer: Option<frame_buffer::FrameBuffer>,
     readback: Vec<u8>,
+    frame_metrics: FrameMetrics,
 }
 
 // 只有 WGL 仍在使用时才切换；显式软件档或 WARP 自身的错误直接返回。
@@ -821,7 +1157,7 @@ fn with_graphics_fallback<T, E: std::fmt::Debug>(
 ) -> Result<T, E> {
     match initialize() {
         Err(error) if switch_to_warp() => {
-            eprintln!("Servo: WGL initialization failed ({error:?}); retrying with ANGLE/WARP");
+            eprintln!("Servo: WGL initialization failed ({error:?}); retrying with ANGLE");
             initialize()
         }
         result => result,
@@ -855,7 +1191,18 @@ impl HostView {
     fn new(id: u32, remote: bool, engine: &servo::Servo) -> Result<Self, Box<dyn Error>> {
         let size = PhysicalSize::new(1, 1);
         let initialize = || {
-            SoftwareRenderingContext::new(size).and_then(|context| {
+            #[cfg(windows)]
+            let context = if remote && std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() != Ok("warp") {
+                SoftwareRenderingContext::new_accelerated(size).or_else(|err| {
+                    eprintln!("Servo: accelerated surface failed ({err:?}), retrying default adapter");
+                    SoftwareRenderingContext::new(size)
+                })
+            } else {
+                SoftwareRenderingContext::new(size)
+            };
+            #[cfg(not(windows))]
+            let context = SoftwareRenderingContext::new(size);
+            context.and_then(|context| {
                 context.make_current()?;
                 Ok(context)
             })
@@ -869,6 +1216,11 @@ impl HostView {
         let context = initialize();
         let context =
             Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
+        #[cfg(windows)]
+        if remote {
+            let gl = context.gleam_gl_api();
+            eprintln!("Servo graphics: {} / {}", gl.get_string(gleam::gl::RENDERER), gl.get_string(gleam::gl::VERSION));
+        }
         let mut location = location::Location::default();
         location.view = id;
         let page = Rc::new(Page {
@@ -897,6 +1249,7 @@ impl HostView {
             awaiting_frame: false,
             frame_buffer: None,
             readback: Vec::new(),
+            frame_metrics: FrameMetrics::new(),
         })
     }
     fn command(&mut self, command: Command) -> Result<(), Box<dyn Error>> {
@@ -1011,7 +1364,13 @@ impl HostView {
                     ),
                 }));
             }
-            Command::Inspector { enabled } => page.inspecting.set(enabled),
+            Command::Inspector { enabled } => {
+                page.inspecting.set(enabled);
+                if !enabled {
+                    page.console_events.borrow_mut().clear();
+                    page.console_events_dropped.set(0);
+                }
+            }
             Command::ExitFullscreen => view.exit_fullscreen(),
             Command::MediaAction { action } => view.notify_media_session_action_event(action),
             Command::UserContent { scripts, styles } => {
@@ -1181,10 +1540,10 @@ impl HostView {
                     ),
                 }
             }
-            Command::Move { x, y } => {
-                view.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(
-                    DevicePoint::new(x, y).into(),
-                )));
+            Command::Move { x, y, movement } => {
+                let mut event = MouseMoveEvent::new(DevicePoint::new(x, y).into());
+                event.movement = movement;
+                view.notify_input_event(InputEvent::MouseMove(event));
             }
             Command::Button { x, y, button, down } => {
                 let action = if down {
@@ -1212,6 +1571,8 @@ impl HostView {
             }
             Command::Key {
                 key,
+                code,
+                paste_text,
                 down,
                 repeat,
                 ctrl,
@@ -1222,6 +1583,10 @@ impl HostView {
                 if let Ok(key) = key.parse::<Key>() {
                     let state = if down { KeyState::Down } else { KeyState::Up };
                     let mut event = KeyboardEvent::from_state_and_key(state, key);
+                    if let Some(code) = code.and_then(|name| name.parse().ok()) {
+                        event.event.code = code;
+                    }
+                    event.paste_text = paste_text;
                     event.event.repeat = repeat;
                     event.event.modifiers.set(Modifiers::CONTROL, ctrl);
                     event.event.modifiers.set(Modifiers::SHIFT, shift);
@@ -1235,12 +1600,16 @@ impl HostView {
     }
     fn paint(&mut self) -> Result<(), Box<dyn Error>> {
         if !self.frames_paused && !self.awaiting_frame && self.page.dirty.replace(false) {
+            let metrics_enabled = self.frame_metrics.enabled;
             let context = &self.context;
             context
                 .make_current()
                 .map_err(|e| format!("Servo context: {e:?}"))?;
             context.prepare_for_rendering();
+            let paint_started = metrics_enabled.then(Instant::now);
             self.view.paint();
+            let servo_paint_ns =
+                paint_started.map_or(0, |started| started.elapsed().as_nanos() as u64);
             let size = context.size();
             // `prepare_for_rendering` binds Servo's current framebuffer. Rebind after painting
             // because page rendering may leave another framebuffer selected.
@@ -1253,6 +1622,7 @@ impl HostView {
             if let Some(len) = len {
                 self.readback.resize(len, 0);
                 let gl = context.gleam_gl_api();
+                let readback_started = metrics_enabled.then(Instant::now);
                 gl.read_pixels_into_buffer(
                     0,
                     0,
@@ -1262,14 +1632,82 @@ impl HostView {
                     gleam::gl::UNSIGNED_BYTE,
                     &mut self.readback,
                 );
+                let readback_ns =
+                    readback_started.map_or(0, |started| started.elapsed().as_nanos() as u64);
                 if gl.get_error() == gleam::gl::NO_ERROR {
-                    let shared = self.frame_buffer.as_mut().is_some_and(|buf| {
-                        buf.publish_from_gl(self.page.id, size.width, size.height, &self.readback)
-                    });
-                    if !shared {
-                        packet_rows(self.page.id, size.width, size.height, &self.readback)?;
+                    let compare_started = metrics_enabled.then(Instant::now);
+                    let publication = self
+                        .frame_buffer
+                        .as_mut()
+                        .map_or(FramePublish::Unavailable, |buffer| {
+                            buffer.publish_from_gl(size.width, size.height, &self.readback)
+                        });
+                    let dirty_compare_ns =
+                        compare_started.map_or(0, |started| started.elapsed().as_nanos() as u64);
+                    match publication {
+                        FramePublish::Unchanged => {
+                            self.frame_metrics.record_unchanged();
+                        }
+                        FramePublish::Published {
+                            first_row,
+                            end_row,
+                            first_col,
+                            end_col,
+                        } => {
+                            let mut event = json!({
+                                "event":"frame",
+                                "width":size.width,
+                                "height":size.height,
+                                "generation":self.frame_buffer.as_ref().map_or(0, |buffer| buffer.generation()),
+                                "first_row":first_row,
+                                "end_row":end_row,
+                                "first_col":first_col,
+                                "end_col":end_col,
+                            });
+                            if metrics_enabled {
+                                event["sent_at_unix_ns"] = json!(unix_time_ns());
+                            }
+                            let ipc_started = metrics_enabled.then(Instant::now);
+                            message(self.page.id, event);
+                            let ipc_send_ns = ipc_started
+                                .map_or(0, |started| started.elapsed().as_nanos() as u64);
+                            if let Some(summary) = self.frame_metrics.record(
+                                self.page.id,
+                                FrameSample {
+                                    servo_paint_ns,
+                                    readback_ns,
+                                    dirty_compare_ns,
+                                    ipc_send_ns,
+                                    dirty_rows: (end_row - first_row) as u64,
+                                    dirty_pixels: ((end_row - first_row) * (end_col - first_col))
+                                        as u64,
+                                },
+                            ) {
+                                message(self.page.id, summary);
+                            }
+                            self.awaiting_frame = true;
+                        }
+                        FramePublish::Unavailable => {
+                            let ipc_started = metrics_enabled.then(Instant::now);
+                            packet_rows(self.page.id, size.width, size.height, &self.readback)?;
+                            let ipc_send_ns = ipc_started
+                                .map_or(0, |started| started.elapsed().as_nanos() as u64);
+                            if let Some(summary) = self.frame_metrics.record(
+                                self.page.id,
+                                FrameSample {
+                                    servo_paint_ns,
+                                    readback_ns,
+                                    dirty_compare_ns,
+                                    ipc_send_ns,
+                                    dirty_rows: size.height as u64,
+                                    dirty_pixels: (size.width as u64) * (size.height as u64),
+                                },
+                            ) {
+                                message(self.page.id, summary);
+                            }
+                            self.awaiting_frame = true;
+                        }
                     }
-                    self.awaiting_frame = true;
                 }
             }
             context.present();
@@ -1332,6 +1770,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     // 聊天卡片使用 2D canvas/SVG。WebGL2/WebGPU 仅在远程网页宿主中打开，
     // 避免本地消息页面无条件进入额外的图形能力路径。
     preferences.dom_webgl2_enabled = remote;
+    preferences.dom_pointer_lock_enabled = remote;
+    preferences.dom_intersection_observer_enabled = remote;
+    preferences.dom_offscreen_canvas_enabled = remote;
+    preferences.dom_fontface_enabled = remote;
+    preferences.dom_visual_viewport_enabled = remote;
+    preferences.dom_indexeddb_enabled = remote;
+    preferences.layout_css_backdrop_filter_enabled = remote;
+    preferences.dom_exec_command_enabled = remote;
     preferences.dom_webgpu_enabled = remote;
     preferences.dom_geolocation_enabled = remote;
     preferences.dom_notification_enabled = remote;
@@ -1439,6 +1885,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         engine.spin_event_loop();
         for view in views.values_mut() {
             view.paint()?;
+        }
+        for view in views.values() {
+            if let Some(events) = view.page.take_console_events() {
+                message(view.page.id, events);
+            }
         }
     }
     Ok(())

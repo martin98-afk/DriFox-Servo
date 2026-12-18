@@ -6,6 +6,7 @@ use std::path::Path;
 pub struct FrameBuffer {
     pixels: memmap2::MmapMut,
     generation: u64,
+    published: bool,
 }
 
 impl FrameBuffer {
@@ -28,7 +29,11 @@ impl FrameBuffer {
         }
         // Qt 在尺寸变化时创建新文件，旧文件只解除链接，已存在的映射不会缩短。
         let pixels = unsafe { memmap2::MmapMut::map_mut(&file) }.ok()?;
-        Some(Self { pixels, generation })
+        Some(Self {
+            pixels,
+            generation,
+            published: false,
+        })
     }
 
     pub fn publish(&mut self, view: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
@@ -39,11 +44,34 @@ impl FrameBuffer {
         true
     }
 
-    pub fn publish_from_gl(&mut self, view: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn publish_from_gl(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> super::FramePublish {
         let Some(target) = self.pixels.get_mut(..pixels.len()) else {
-            return false;
+            return super::FramePublish::Unavailable;
         };
-        super::publish_rows_from_gl(view, width, height, self.generation, target, pixels);
-        true
+        let first_frame = !self.published;
+        let Ok(dirty_rect) =
+            super::changed_rect_from_gl(width, height, target, pixels, first_frame)
+        else {
+            return super::FramePublish::Unavailable;
+        };
+        self.published = true;
+        match dirty_rect {
+            Some((first_row, end_row, first_col, end_col)) => super::FramePublish::Published {
+                first_row,
+                end_row,
+                first_col,
+                end_col,
+            },
+            None => super::FramePublish::Unchanged,
+        }
     }
 }

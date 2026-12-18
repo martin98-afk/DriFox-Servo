@@ -9,6 +9,7 @@ pub struct FrameBuffer {
     handle: HANDLE,
     capacity: usize,
     generation: u64,
+    published: bool,
 }
 
 impl FrameBuffer {
@@ -42,6 +43,7 @@ impl FrameBuffer {
             handle,
             capacity,
             generation,
+            published: false,
         })
     }
 
@@ -55,19 +57,36 @@ impl FrameBuffer {
         true
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn publish_from_gl(
         &mut self,
-        view_id: u32,
         width: u32,
         height: u32,
         pixels: &[u8],
-    ) -> bool {
+    ) -> super::FramePublish {
         if pixels.len() > self.capacity {
-            return false;
+            return super::FramePublish::Unavailable;
         }
         let target = unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), pixels.len()) };
-        super::publish_rows_from_gl(view_id, width, height, self.generation, target, pixels);
-        true
+        let first_frame = !self.published;
+        let Ok(dirty_rect) =
+            super::changed_rect_from_gl(width, height, target, pixels, first_frame)
+        else {
+            return super::FramePublish::Unavailable;
+        };
+        self.published = true;
+        match dirty_rect {
+            Some((first_row, end_row, first_col, end_col)) => super::FramePublish::Published {
+                first_row,
+                end_row,
+                first_col,
+                end_col,
+            },
+            None => super::FramePublish::Unchanged,
+        }
     }
 }
 

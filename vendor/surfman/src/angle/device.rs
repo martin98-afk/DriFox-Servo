@@ -210,15 +210,21 @@ impl Device {
             debug_assert!(d3d11_feature_level >= D3D_FEATURE_LEVEL_9_3);
             let d3d11_device = ComPtr::from_raw(d3d11_device);
 
+            if !EGL_FUNCTIONS.with(|egl| egl.GetProcAddress.is_loaded() && egl.GetPlatformDisplay.is_loaded()) {
+                eprintln!("Servo ANGLE: libEGL.dll missing or does not provide EGL 1.5");
+                return Err(Error::RequiredExtensionUnavailable);
+            }
             let eglCreateDeviceANGLE = EGL_EXTENSION_FUNCTIONS
                 .CreateDeviceANGLE
-                .expect("Where's the `EGL_ANGLE_device_creation` extension?");
+                .ok_or(Error::RequiredExtensionUnavailable)?;
             let egl_device = eglCreateDeviceANGLE(
                 EGL_D3D11_DEVICE_ANGLE as EGLint,
                 d3d11_device.as_raw() as *mut c_void,
                 ptr::null_mut(),
             );
-            assert_ne!(egl_device, EGL_NO_DEVICE_EXT);
+            if egl_device == EGL_NO_DEVICE_EXT {
+                return Err(Error::DeviceOpenFailed);
+            }
 
             EGL_FUNCTIONS.with(|egl| {
                 let attribs = [egl::NONE as EGLAttrib, egl::NONE as EGLAttrib, 0, 0];
@@ -227,12 +233,15 @@ impl Device {
                     egl_device as *mut c_void,
                     &attribs[0],
                 );
-                assert_ne!(egl_display, egl::NO_DISPLAY);
+                if egl_display == egl::NO_DISPLAY {
+                    return Err(Error::DeviceOpenFailed);
+                }
 
-                // I don't think this should ever fail.
                 let (mut major_version, mut minor_version) = (0, 0);
                 let result = egl.Initialize(egl_display, &mut major_version, &mut minor_version);
-                assert_ne!(result, egl::FALSE);
+                if result == egl::FALSE {
+                    return Err(Error::DeviceOpenFailed);
+                }
 
                 Ok(Device {
                     egl_display,
