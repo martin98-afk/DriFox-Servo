@@ -95,6 +95,10 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.7
+- 同步官方 servo main 最新修复：布局 `writing-mode` 与行内流、WebGL 模板缓冲校验、`<details>` 与 radio 组更新、ServiceWorker `/fetch` 等。
+- SVG 图片支持 CSS/SMIL 声明式动画，修复 CSS 值分割嵌套块并加固动画解析与字体族规范化。
+- 推进 WebRTC、布局、存储与图像编解码等多模块实现并同步 WPT 期望。
 ## v0.9.6
 
 - 新增 favicon 变更事件通知：通过 `notify_favicon_changed` 将图标尺寸、像素格式与 base64 数据发给前端，无图标时发送 empty 标记（网页 tab 显示站点自身图标）。
