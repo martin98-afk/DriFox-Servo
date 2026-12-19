@@ -2018,6 +2018,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     // Servo 已实现 IntersectionObserver，但默认关闭；GitHub 等站点依赖它加载懒加载区块。
     preferences.dom_intersection_observer_enabled = true;
     preferences.accessibility_enabled = true;
+    // 会话历史会把旧页面 pipeline 留在内存里供前进/后退即时恢复，Servo 默认最多 20 份活页面。
+    // 内置浏览器等远程页按整页体量太重，收紧到 8 步：更早的条目仍可后退，但 trim_history 已把
+    // 其 pipeline 淘汰成待重载，退到那里会整页重载。本地页靠重建 WebView 已不保留历史。
+    preferences.session_history_max_length = 8;
     let debug_port = if remote {
         std::env::var("DRIFOX_SERVO_DEVTOOLS_PORT")
             .ok()
