@@ -1267,6 +1267,7 @@ struct HostView {
     page: Rc<Page>,
     context: Rc<SoftwareRenderingContext>,
     engine: servo::Servo,
+    user_content: Rc<servo::UserContentManager>,
     scripts: Vec<Rc<servo::UserScript>>,
     styles: Vec<Rc<servo::user_contents::UserStyleSheet>>,
     frames_paused: bool,
@@ -1274,6 +1275,11 @@ struct HostView {
     frame_buffer: Option<frame_buffer::FrameBuffer>,
     readback: Vec<u8>,
     frame_metrics: FrameMetrics,
+    scale: f32,
+    zoom: f32,
+    focused: bool,
+    dark_theme: Option<bool>,
+    accessibility_active: bool,
 }
 
 // 只有 WGL 仍在使用时才切换；显式软件档或 WARP 自身的错误直接返回。
@@ -1358,18 +1364,14 @@ impl HostView {
             context: RefCell::new(Some(context.clone())),
             ..Page::default()
         });
-        let mut builder = WebViewBuilder::new(engine, context.clone())
-            .delegate(page.clone())
-            .user_content_manager(Rc::new(servo::UserContentManager::new(engine)));
-        if remote {
-            builder = builder.geolocation_delegate(page.location.clone());
-        }
-        let view = builder.build();
+        let user_content = Rc::new(servo::UserContentManager::new(engine));
+        let view = Self::build_webview(engine, context.clone(), &page, &user_content, 1.0, None);
         Ok(Self {
             view,
             page,
             context,
             engine: engine.clone(),
+            user_content,
             scripts: Vec::new(),
             styles: Vec::new(),
             frames_paused: false,
@@ -1377,7 +1379,64 @@ impl HostView {
             frame_buffer: None,
             readback: Vec::new(),
             frame_metrics: FrameMetrics::new(),
+            scale: 1.0,
+            zoom: 1.0,
+            focused: true,
+            dark_theme: None,
+            accessibility_active: false,
         })
+    }
+    fn build_webview(
+        engine: &servo::Servo,
+        context: Rc<SoftwareRenderingContext>,
+        page: &Rc<Page>,
+        user_content: &Rc<servo::UserContentManager>,
+        scale: f32,
+        initial_url: Option<Url>,
+    ) -> WebView {
+        let mut builder = WebViewBuilder::new(engine, context)
+            .delegate(page.clone())
+            .user_content_manager(user_content.clone())
+            .hidpi_scale_factor(euclid::Scale::new(scale));
+        if let Some(url) = initial_url {
+            builder = builder.url(url);
+        }
+        if page.remote {
+            builder = builder.geolocation_delegate(page.location.clone());
+        }
+        builder.build()
+    }
+    // 本地页面不走前进/后退，而 Servo 的 `load` 会把旧文档留在会话历史里并保持其 pipeline
+    // 存活；重复加载因此线性堆积。重建 WebView 并丢弃旧实例，让 `CloseWebView` 一起关闭
+    // 旧浏览上下文中保留的所有 pipeline。
+    fn replace_webview(&mut self, initial_url: Option<Url>) {
+        let new_view = Self::build_webview(
+            &self.engine,
+            self.context.clone(),
+            &self.page,
+            &self.user_content,
+            self.scale,
+            initial_url,
+        );
+        let old_view = std::mem::replace(&mut self.view, new_view);
+        drop(old_view);
+        self.page.popups.borrow_mut().clear();
+        self.view.set_page_zoom(self.zoom);
+        self.view.set_focused(self.focused);
+        if let Some(dark) = self.dark_theme {
+            self.view.notify_theme_change(if dark {
+                servo::Theme::Dark
+            } else {
+                servo::Theme::Light
+            });
+        }
+        if self.accessibility_active {
+            self.view.set_accessibility_active(true);
+        }
+        if self.frames_paused {
+            self.view.hide();
+        }
+        self.page.dirty.set(true);
     }
     fn command(&mut self, command: Command) -> Result<(), Box<dyn Error>> {
         let view = &self.view;
@@ -1431,8 +1490,13 @@ impl HostView {
                 page.pending_local_completion.set(false);
                 page.navigated.set(true);
                 *page.document.borrow_mut() = Some(url.clone());
-                view.set_page_zoom(zoom.unwrap_or(1.0).clamp(0.25, 5.0));
-                view.load(url);
+                self.zoom = zoom.unwrap_or(1.0).clamp(0.25, 5.0);
+                if page.remote {
+                    view.set_page_zoom(self.zoom);
+                    view.load(url);
+                } else {
+                    self.replace_webview(Some(url));
+                }
             }
             Command::ControlReply { key, value } => page.controls.borrow_mut().answer(key, value),
             Command::Composition { state, data } => {
@@ -1444,11 +1508,14 @@ impl HostView {
                 };
                 view.notify_input_event(InputEvent::Ime(event));
             }
-            Command::SetTheme { dark } => view.notify_theme_change(if dark {
-                servo::Theme::Dark
-            } else {
-                servo::Theme::Light
-            }),
+            Command::SetTheme { dark } => {
+                self.dark_theme = Some(dark);
+                view.notify_theme_change(if dark {
+                    servo::Theme::Dark
+                } else {
+                    servo::Theme::Light
+                })
+            }
             Command::Touch {
                 phase,
                 id,
@@ -1470,6 +1537,7 @@ impl HostView {
                 view.notify_input_event(InputEvent::Touch(event));
             }
             Command::Accessibility { active } => {
+                self.accessibility_active = active;
                 view.set_accessibility_active(active);
             }
             Command::AccessibilityAction { action } => {
@@ -1561,7 +1629,9 @@ impl HostView {
             }
             Command::SetZoom { factor } => {
                 if factor.is_finite() {
-                    view.set_page_zoom(factor.clamp(0.25, 5.0));
+                    let zoom = factor.clamp(0.25, 5.0);
+                    self.zoom = zoom;
+                    view.set_page_zoom(zoom);
                 }
             }
             Command::Reload => view.reload(),
@@ -1596,15 +1666,21 @@ impl HostView {
                     // high-water allocation once it is at least twice the current frame.
                     self.readback = Vec::new();
                 }
+                self.scale = scale;
                 view.set_hidpi_scale_factor(euclid::Scale::new(scale));
                 view.resize(PhysicalSize::new(width, height));
             }
             Command::ZoomPage { factor } => {
                 if factor.is_finite() && factor > 0.0 {
-                    view.set_page_zoom((view.page_zoom() * factor).clamp(0.4, 8.0));
+                    let zoom = (view.page_zoom() * factor).clamp(0.4, 8.0);
+                    self.zoom = zoom;
+                    view.set_page_zoom(zoom);
                 }
             }
-            Command::Focus { focused } => view.set_focused(focused),
+            Command::Focus { focused } => {
+                self.focused = focused;
+                view.set_focused(focused);
+            }
             Command::Evaluate { script, id } => {
                 view.evaluate_javascript(script, move |result| {
                     message(
