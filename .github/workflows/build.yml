@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $deps = "target\dependencies"
+          $deps = Join-Path $env:GITHUB_WORKSPACE "target\dependencies"
           New-Item -ItemType Directory -Force -Path $deps | Out-Null
           $urls = @(
             "https://github.com/servo/servo-build-deps/releases/download/msvc-deps/gstreamer-1.0-msvc-x86_64-1.22.8.msi",
@@ -90,10 +90,11 @@ jobs:
           foreach ($url in $urls) {
             $file = Join-Path $env:RUNNER_TEMP ([IO.Path]::GetFileName($url))
             Invoke-WebRequest -Uri $url -OutFile $file
-            Start-Process msiexec.exe -ArgumentList "/a `"$file`" TARGETDIR=`"$deps`" /qn" -Wait
+            $p = Start-Process msiexec.exe -ArgumentList "/a `"$file`" TARGETDIR=`"$deps`" /qn" -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec failed ($($p.ExitCode)): $url" }
           }
-          $root = (Resolve-Path (Join-Path $deps "gstreamer\1.0\msvc_x86_64")).Path
-          if (!(Test-Path (Join-Path $root "bin\ffi-7.dll"))) { throw "GStreamer install failed" }
+          $root = Join-Path $deps "gstreamer\1.0\msvc_x86_64"
+          if (!(Test-Path (Join-Path $root "bin\ffi-7.dll"))) { throw "GStreamer install failed: $root" }
           "GSTREAMER_1_0_ROOT_MSVC_X86_64=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
