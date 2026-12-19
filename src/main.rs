@@ -1884,6 +1884,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             command: Command::Close,
         }));
     });
+    // GStreamer 的 downloadbuffer 用 g_get_user_cache_dir() 放临时文件；低完整性宿主
+    // 写不进默认的 INetCache，改指向 profile 内的可写目录（需在 GStreamer 初始化前设置）。
+    if std::env::var_os("XDG_CACHE_HOME").is_none() {
+        let cache_dir = std::env::var_os("DRIFOX_SERVO_PROFILE")
+            .map(|profile| std::path::PathBuf::from(profile).join("tmp"))
+            .or_else(|| std::env::var_os("TEMP").map(std::path::PathBuf::from));
+        if let Some(cache_dir) = cache_dir {
+            let _ = std::fs::create_dir_all(&cache_dir);
+            unsafe { std::env::set_var("XDG_CACHE_HOME", &cache_dir) };
+        }
+    }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let opts = servo::Opts {
         storage_directory: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
