@@ -1115,6 +1115,133 @@ fn export_svg(svg: &str, background: [u8; 3]) -> Result<String, Box<dyn Error>> 
     Ok(base64::engine::general_purpose::STANDARD.encode(png))
 }
 
+/// 读取 Windows 系统代理（Internet Settings）。环境变量未提供代理时作为兜底。
+#[cfg(windows)]
+fn system_proxy() -> Option<(String, String, String)> {
+    use winapi::shared::minwindef::{DWORD, HKEY};
+    use winapi::um::winnt::{KEY_READ, REG_DWORD, REG_SZ};
+    use winapi::um::winreg::{
+        HKEY_CURRENT_USER, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    unsafe fn query_string(key: HKEY, name: &str) -> Option<String> {
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let mut ty: DWORD = 0;
+        let mut size: DWORD = 0;
+        if RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut size,
+        ) != 0
+            || ty != REG_SZ
+            || size == 0
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize + 1) / 2];
+        if RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        ) != 0
+        {
+            return None;
+        }
+        let len = (size as usize / 2).saturating_sub(1);
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    let normalize = |addr: &str| {
+        let addr = addr.trim();
+        if addr.contains("://") {
+            addr.to_string()
+        } else {
+            format!("http://{addr}")
+        }
+    };
+
+    unsafe {
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return None;
+        }
+        let mut enable: DWORD = 0;
+        let mut ty: DWORD = 0;
+        let mut size = std::mem::size_of::<DWORD>() as DWORD;
+        let name: Vec<u16> = "ProxyEnable".encode_utf16().chain(Some(0)).collect();
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            (&mut enable as *mut DWORD).cast(),
+            &mut size,
+        );
+        if rc != 0 || ty != REG_DWORD || enable == 0 {
+            RegCloseKey(key);
+            return None;
+        }
+        let server = query_string(key, "ProxyServer").unwrap_or_default();
+        let override_ = query_string(key, "ProxyOverride").unwrap_or_default();
+        RegCloseKey(key);
+        if server.is_empty() {
+            return None;
+        }
+
+        let mut http = String::new();
+        let mut https = String::new();
+        for part in server.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((scheme, addr)) = part.split_once('=') {
+                match scheme.trim().to_ascii_lowercase().as_str() {
+                    "http" => http = normalize(addr),
+                    "https" => https = normalize(addr),
+                    _ => {},
+                }
+            } else {
+                let url = normalize(part);
+                if http.is_empty() {
+                    http = url.clone();
+                }
+                if https.is_empty() {
+                    https = url;
+                }
+            }
+        }
+        let bypass = override_
+            .split(';')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .flat_map(|item| {
+                if item.eq_ignore_ascii_case("<local>") {
+                    vec![
+                        "localhost".to_string(),
+                        "127.0.0.1".to_string(),
+                        "::1".to_string(),
+                    ]
+                } else {
+                    vec![item.to_string()]
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        Some((http, https, bypass))
+    }
+}
+
 #[cfg(windows)]
 fn font_preferences() -> servo::Preferences {
     let collection = dwrote::FontCollection::system();
@@ -1781,6 +1908,26 @@ fn run() -> Result<(), Box<dyn Error>> {
     preferences.dom_webgpu_enabled = remote;
     preferences.dom_geolocation_enabled = remote;
     preferences.dom_notification_enabled = remote;
+    // 现代网页常用的 CSS 能力（映射到 stylo prefs）。
+    preferences.layout_css_aspect_ratio_enabled = remote;
+    preferences.layout_css_columns_enabled = remote;
+    preferences.layout_css_container_queries_enabled = remote;
+    preferences.layout_css_font_variations_enabled = remote;
+    preferences.layout_css_webkit_text_fill_color_enabled = remote;
+    preferences.layout_css_writing_mode_enabled = remote;
+    preferences.layout_css_anchor_positioning_enabled = remote;
+    preferences.layout_css_ellipse_corners_enabled = remote;
+    // 现代网页常用的 DOM 能力（script 侧已实现）。
+    preferences.dom_serviceworker_enabled = remote;
+    preferences.dom_adoptedstylesheet_enabled = remote;
+    preferences.mathml_core_enabled = remote;
+    preferences.viewport_meta_enabled = remote;
+    preferences.network_http_disk_cache_enabled = remote;
+    preferences.dom_allow_scripts_to_close_windows = remote;
+    preferences.dom_allow_preloading_module_descendants = remote;
+    preferences.dom_script_asynch = remote;
+    preferences.dom_servoparser_async_html_tokenizer_enabled = remote;
+    preferences.media_glvideo_enabled = remote;
     // Servo 已实现 IntersectionObserver，但默认关闭；GitHub 等站点依赖它加载懒加载区块。
     preferences.dom_intersection_observer_enabled = true;
     preferences.accessibility_enabled = true;
@@ -1803,9 +1950,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .or_else(|_| std::env::var(key))
                 .unwrap_or_default()
         };
-        preferences.network_http_proxy_uri = env_proxy("HTTP_PROXY");
-        preferences.network_https_proxy_uri = env_proxy("HTTPS_PROXY");
-        let bypass = env_proxy("NO_PROXY");
+        let mut http_proxy = env_proxy("HTTP_PROXY");
+        let mut https_proxy = env_proxy("HTTPS_PROXY");
+        let mut bypass = env_proxy("NO_PROXY");
+        if http_proxy.is_empty() && https_proxy.is_empty() {
+            #[cfg(windows)]
+            if let Some((http, https, no_proxy)) = system_proxy() {
+                http_proxy = http;
+                https_proxy = https;
+                if bypass.is_empty() {
+                    bypass = no_proxy;
+                }
+            }
+        }
+        preferences.network_http_proxy_uri = http_proxy;
+        preferences.network_https_proxy_uri = https_proxy;
         preferences.network_http_no_proxy = format!("localhost,127.0.0.1,::1,{bypass}");
     }
     if std::env::args().any(|arg| arg == "--transparent") {
