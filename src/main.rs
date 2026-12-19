@@ -141,6 +141,9 @@ enum Command {
     Screenshot {
         id: u64,
     },
+    MemoryReport {
+        id: u64,
+    },
     ExportSvg {
         svg: String,
         background: [u8; 3],
@@ -1447,7 +1450,8 @@ impl HostView {
             Command::DevtoolsReply { .. }
             | Command::Close
             | Command::CreateView
-            | Command::CloseView => {}
+            | Command::CloseView
+            | Command::MemoryReport { .. } => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
                 if paused {
@@ -2105,6 +2109,47 @@ fn run() -> Result<(), Box<dyn Error>> {
                         } else {
                             request.deny();
                         }
+                    }
+                }
+                Command::MemoryReport { id } => {
+                    let callback = servo_base::generic_channel::GenericCallback::<
+                        servo::profile_traits::mem::MemoryReportResult,
+                    >::new(move |result| {
+                        let event = match result {
+                            Ok(report) => {
+                                let results: Vec<Value> = report
+                                    .results
+                                    .iter()
+                                    .map(|process| {
+                                        json!({
+                                            "pid": process.pid,
+                                            "is_main_process": process.is_main_process,
+                                            "reports": process
+                                                .reports
+                                                .iter()
+                                                .map(|report| json!({
+                                                    "path": report.path,
+                                                    "kind": format!("{:?}", report.kind),
+                                                    "size": report.size,
+                                                }))
+                                                .collect::<Vec<_>>(),
+                                        })
+                                    })
+                                    .collect();
+                                json!({"event":"memory_report","id":id,"results":results})
+                            }
+                            Err(error) => {
+                                json!({"event":"memory_report","id":id,"error":format!("{error:?}")})
+                            }
+                        };
+                        message(view_id, event);
+                    });
+                    match callback {
+                        Ok(callback) => engine.create_memory_report(callback),
+                        Err(error) => message(
+                            view_id,
+                            json!({"event":"memory_report","id":id,"error":format!("{error:?}")}),
+                        ),
                     }
                 }
                 Command::CreateView if shared && view_id != 0 => {
