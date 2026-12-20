@@ -48,6 +48,10 @@ impl FrameBuffer {
         self.generation
     }
 
+    pub fn capacity(&self) -> usize {
+        self.pixels.len()
+    }
+
     pub fn publish_from_gl(
         &mut self,
         width: u32,

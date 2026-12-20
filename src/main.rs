@@ -144,6 +144,9 @@ enum Command {
     MemoryReport {
         id: u64,
     },
+    DebugStats {
+        id: u64,
+    },
     ExportSvg {
         svg: String,
         background: [u8; 3],
@@ -1451,7 +1454,8 @@ impl HostView {
             | Command::Close
             | Command::CreateView
             | Command::CloseView
-            | Command::MemoryReport { .. } => {}
+            | Command::MemoryReport { .. }
+            | Command::DebugStats { .. } => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
                 if paused {
@@ -2151,6 +2155,46 @@ fn run() -> Result<(), Box<dyn Error>> {
                             json!({"event":"memory_report","id":id,"error":format!("{error:?}")}),
                         ),
                     }
+                }
+                Command::DebugStats { id } => {
+                    let view_stats: Vec<Value> = views
+                        .values()
+                        .map(|view| {
+                            let page = &view.page;
+                            json!({
+                                "view_id": page.id,
+                                "remote": page.remote,
+                                "paused": view.frames_paused,
+                                "awaiting_frame": view.awaiting_frame,
+                                "readback_bytes": view.readback.len(),
+                                "frame_buffer_bytes": view
+                                    .frame_buffer
+                                    .as_ref()
+                                    .map_or(0, |buffer| buffer.capacity()),
+                                "popups": page.popups.borrow().len(),
+                                "document": page
+                                    .document
+                                    .borrow()
+                                    .as_ref()
+                                    .map(|url| url.as_str().to_string()),
+                                "zoom": view.zoom,
+                                "scale": view.scale,
+                                "scripts": view.scripts.len(),
+                                "styles": view.styles.len(),
+                            })
+                        })
+                        .collect();
+                    message(
+                        view_id,
+                        json!({
+                            "event": "result",
+                            "id": id,
+                            "value": {
+                                "pid": std::process::id(),
+                                "views": view_stats,
+                            },
+                        }),
+                    );
                 }
                 Command::CreateView if shared && view_id != 0 => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = views.entry(view_id)
