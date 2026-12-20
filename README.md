@@ -58,10 +58,11 @@ cargo rustc --release --locked --bin drifox-servo-host -j 4 -- -C strip=symbols
 
 ### macOS
 
-Xcode Command Line Tools 即可，bindgen 使用系统 libclang。
+安装 Xcode Command Line Tools 及 GStreamer 1.22.3 universal 的运行包和开发包。使用同级 Servo 源码构建 arm64 宿主后，运行打包脚本收集动态库与插件。
 
 ```bash
-cargo build --release --locked -j 3
+cargo build --release -j 3
+python3 scripts/package_gstreamer.py
 ```
 
 ## CI
@@ -85,7 +86,8 @@ cargo build --release --locked -j 3
 下载后按平台放到主仓：
 
 - Windows：`native/bin/drifox-servo-host.exe`
-- Linux / macOS：`native/bin/drifox-servo-host`（加可执行权限）
+- Linux：`native/bin/drifox-servo-host`（加可执行权限）
+- macOS：发布资产为 arm64 可执行文件。DriFox 打包时将配套的 GStreamer 运行库放在 `native/bin/lib/`。单独使用时请保留同级 `lib/` 目录，或安装官方 GStreamer 1.22.3 universal 运行包。
 
 或直接指向任意路径：
 
@@ -94,6 +96,11 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v0.9.11
+
+- Windows 的共享 ANGLE 宿主复用同一图形设备，减少频繁开关视图后的内存和句柄增长。
+- macOS 增加宿主目录及其 `lib/` 子目录的动态库搜索路径，同时兼容系统安装的 GStreamer。修复 `@rpath/libgstplay-1.0.0.dylib` 找不到导致的启动失败。
 
 ## v0.9.10
 
