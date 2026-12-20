@@ -95,6 +95,13 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.10
+
+- 新增 `memory_report` 与 `debug_stats` 诊断命令：回传 Servo 内存分项报告、共享宿主视图与缓冲统计。
+- 本地页面 `load` 重建 WebView，释放会话历史保留的旧文档；远程页面会话历史存活上限收紧到 8 步。
+- 低完整性宿主兜底设置 `XDG_CACHE_HOME`，修复 GStreamer 临时文件不可写。
+- 同步官方 servo main 最新更新：WebRTC ICE server URL 校验、WebGL packed format 尺寸修复与 `bytes_per_pixel` 复用、stream transfer 错误消息、XR GlWindow 会话退出、布局 `WritingMode` 辅助函数重构、urlpattern 0.6 升级及多项依赖升级。
+
 ## v0.9.8
 - 修复 GIF 解码：宽容处理使用 TIFF 风格 LZW 码宽切换的 GIF 流（Chromium 等浏览器可正常显示的流），并支持帧合成、透明索引、隔行扫描与循环次数。
 ## v0.9.7
