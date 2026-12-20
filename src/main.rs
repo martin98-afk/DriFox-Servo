@@ -950,9 +950,6 @@ impl WebViewDelegate for Page {
             json!({"event":"favicon","width":image.width,"height":image.height,"format":format,"data":data}),
         );
     }
-    fn notify_pointer_lock_changed(&self, _: WebView, locked: bool) {
-        message(self.id, json!({"event":"pointer_lock","value":locked}));
-    }
     fn notify_fullscreen_state_changed(&self, _: WebView, fullscreen: bool) {
         message(self.id, json!({"event":"fullscreen","value":fullscreen}));
     }
@@ -1328,14 +1325,7 @@ impl HostView {
         let size = PhysicalSize::new(1, 1);
         let initialize = || {
             #[cfg(windows)]
-            let context = if remote && std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() != Ok("warp") {
-                SoftwareRenderingContext::new_accelerated(size).or_else(|err| {
-                    eprintln!("Servo: accelerated surface failed ({err:?}), retrying default adapter");
-                    SoftwareRenderingContext::new(size)
-                })
-            } else {
-                SoftwareRenderingContext::new(size)
-            };
+            let context = SoftwareRenderingContext::new(size);
             #[cfg(not(windows))]
             let context = SoftwareRenderingContext::new(size);
             context.and_then(|context| {
@@ -1747,9 +1737,8 @@ impl HostView {
                     ),
                 }
             }
-            Command::Move { x, y, movement } => {
-                let mut event = MouseMoveEvent::new(DevicePoint::new(x, y).into());
-                event.movement = movement;
+            Command::Move { x, y, movement: _ } => {
+                let event = MouseMoveEvent::new(DevicePoint::new(x, y).into());
                 view.notify_input_event(InputEvent::MouseMove(event));
             }
             Command::Button { x, y, button, down } => {
@@ -1779,7 +1768,7 @@ impl HostView {
             Command::Key {
                 key,
                 code,
-                paste_text,
+                paste_text: _,
                 down,
                 repeat,
                 ctrl,
@@ -1793,7 +1782,6 @@ impl HostView {
                     if let Some(code) = code.and_then(|name| name.parse().ok()) {
                         event.event.code = code;
                     }
-                    event.paste_text = paste_text;
                     event.event.repeat = repeat;
                     event.event.modifiers.set(Modifiers::CONTROL, ctrl);
                     event.event.modifiers.set(Modifiers::SHIFT, shift);
@@ -1988,7 +1976,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     // 聊天卡片使用 2D canvas/SVG。WebGL2/WebGPU 仅在远程网页宿主中打开，
     // 避免本地消息页面无条件进入额外的图形能力路径。
     preferences.dom_webgl2_enabled = remote;
-    preferences.dom_pointer_lock_enabled = remote;
     preferences.dom_intersection_observer_enabled = remote;
     preferences.dom_offscreen_canvas_enabled = remote;
     preferences.dom_fontface_enabled = remote;
