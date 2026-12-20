@@ -125,6 +125,14 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 - 视口大幅缩小时释放高水位读回分配。
 - 帧事件携带变化矩形边界，减少无变化像素的复制和 Qt 更新。
 
+## Windows 共享宿主的设备生命周期
+
+构建时请把 [DriFox 使用的 Servo 分支](https://github.com/martin98-afk/servo/tree/main) 放在同级 `../servo`，需要其中的 `SoftwareRenderingContext::rendering_device()` 接口。
+
+Windows 使用 ANGLE 时，每个宿主在渲染线程复用一个 D3D11 设备。视图各自拥有 GL 上下文、交换链和帧映射，关闭时独立销毁。设备句柄不保留首个视图，空闲复用期间也能用于新页面。WGL 与其他平台保持原有路径。
+
+在 DriFox 主仓把 `DRIFOX_SERVO_HOST` 指向待测程序后执行 `pytest tests/perf/test_servo_view_churn.py -s`。测试会强制使用 WARP，保留一页并反复开关其他页，比较预热后的私有内存与句柄数，并验证保留页能继续重绘。
+
 ## 帧缓冲内存管理
 
 共享帧映射按视口 RGBA 像素所需的字节数分配，最大仍为每视图 128 MiB。暂停页面会释放映射与 GPU 读回缓冲，并将渲染 surface 缩至 1 × 1。恢复时主程序先下发当前映射和视口，再解除暂停。视口收缩到旧读回容量的一半或更小时，宿主会丢弃高水位分配并按当前帧重建。

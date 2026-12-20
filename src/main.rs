@@ -1326,9 +1326,29 @@ fn graphics_backend_retries_only_after_switching() {
     );
 }
 
-impl HostView {
-    fn new(id: u32, remote: bool, engine: &servo::Servo) -> Result<Self, Box<dyn Error>> {
+// Qt 5 的 ANGLE 保留外部 D3D11 设备直到进程退出。共享宿主只建一个设备，
+// 各页依然独占 GL 上下文和帧缓冲。最后一页关闭后的空闲复用期也沿用该设备。
+#[derive(Default)]
+struct HostGraphics {
+    #[cfg(windows)]
+    device: Option<servo::SoftwareRenderingDevice>,
+}
+
+impl HostGraphics {
+    fn create_context(&mut self, remote: bool) -> Result<SoftwareRenderingContext, Box<dyn Error>> {
+        #[cfg(not(windows))]
+        let _ = remote;
         let size = PhysicalSize::new(1, 1);
+        #[cfg(windows)]
+        if let Some(device) = &self.device {
+            let context = device
+                .create_context(size)
+                .map_err(|e| format!("Servo graphics initialization: {e:?}"))?;
+            context
+                .make_current()
+                .map_err(|e| format!("Servo context: {e:?}"))?;
+            return Ok(context);
+        }
         let initialize = || {
             #[cfg(windows)]
             let context = if remote && std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() != Ok("warp") {
@@ -1353,8 +1373,23 @@ impl HostView {
         );
         #[cfg(not(windows))]
         let context = initialize();
-        let context =
-            Rc::new(context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?);
+        let context = context.map_err(|e| format!("Servo graphics initialization: {e:?}"))?;
+        #[cfg(windows)]
+        if context.gleam_gl_api().get_type() == gleam::gl::GlType::Gles {
+            self.device = Some(context.rendering_device());
+        }
+        Ok(context)
+    }
+}
+
+impl HostView {
+    fn new(
+        id: u32,
+        remote: bool,
+        engine: &servo::Servo,
+        graphics: &mut HostGraphics,
+    ) -> Result<Self, Box<dyn Error>> {
+        let context = Rc::new(graphics.create_context(remote)?);
         #[cfg(windows)]
         if remote {
             let gl = context.gleam_gl_api();
@@ -2085,9 +2120,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         engine.set_delegate(debug_server.clone());
     }
     let shared = std::env::args().any(|arg| arg == "--shared");
+    let mut graphics = HostGraphics::default();
     let mut views = BTreeMap::new();
     if !shared {
-        views.insert(0, HostView::new(0, remote, &engine)?);
+        views.insert(0, HostView::new(0, remote, &engine, &mut graphics)?);
     }
     loop {
         let event = if views
@@ -2199,7 +2235,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 Command::CreateView if shared && view_id != 0 => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = views.entry(view_id)
                     {
-                        match HostView::new(view_id, remote, &engine) {
+                        match HostView::new(view_id, remote, &engine, &mut graphics) {
                             Ok(view) => {
                                 entry.insert(view);
                             }
