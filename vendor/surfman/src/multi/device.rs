@@ -85,6 +85,24 @@ where
             Device::Alternate(ref device) => device.gl_api(),
         }
     }
+
+    #[cfg(windows)]
+    pub fn shared_handle(&self, surface: &Surface<Def, Alt>) -> Option<usize> {
+        match (self, surface) {
+            (Device::Default(device), Surface::Default(surface)) => device.shared_handle(surface),
+            (Device::Alternate(device), Surface::Alternate(surface)) => device.shared_handle(surface),
+            _ => None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn egl_image_id(&self, surface: &Surface<Def, Alt>) -> Option<usize> {
+        match (self, surface) {
+            (Device::Default(device), Surface::Default(surface)) => device.egl_image_id(surface),
+            (Device::Alternate(device), Surface::Alternate(surface)) => device.egl_image_id(surface),
+            _ => None,
+        }
+    }
 }
 
 impl<Def, Alt> DeviceInterface for Device<Def, Alt>

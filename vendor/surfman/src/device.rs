@@ -229,6 +229,21 @@ where
     /// 0, the default framebuffer, depending on platform.
     fn surface_info(&self, surface: &Self::Surface) -> SurfaceInfo;
 
+    /// Returns a platform-native cross-process sharing handle when the backend exposes one.
+    /// Windows ANGLE and WGL surfaces use a legacy DXGI shared handle. Other backends return
+    /// `None`.
+    #[cfg(windows)]
+    fn shared_handle(&self, _surface: &Self::Surface) -> Option<usize> {
+        None
+    }
+
+    /// Returns the EGLImage identity for an EGL-backed surface. The caller must validate that
+    /// the active EGL implementation can export that image before using it.
+    #[cfg(unix)]
+    fn egl_image_id(&self, surface: &Self::Surface) -> Option<usize> {
+        Some(self.surface_info(surface).id.0)
+    }
+
     /// Returns the OpenGL texture object containing the contents of this surface.
     ///
     /// It is only legal to read from, not write to, this texture object.

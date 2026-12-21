@@ -33,6 +33,8 @@ mod frame_buffer;
 #[cfg(unix)]
 #[path = "unix_frame_buffer.rs"]
 mod frame_buffer;
+#[cfg(target_os = "macos")]
+mod iosurface;
 mod location;
 
 /// Python 侧的输入法组词阶段（与 servo 0.8 的 CompositionState 协议保持一致）。
@@ -200,6 +202,14 @@ enum Command {
         name: String,
         capacity: usize,
         generation: u64,
+    },
+    #[cfg(target_os = "macos")]
+    SurfaceStream {
+        service: Option<String>,
+    },
+    #[cfg(target_os = "macos")]
+    SurfaceProbe {
+        enabled: bool,
     },
     Presented,
     Close,
@@ -370,6 +380,7 @@ enum FramePublish {
 #[derive(Clone, Copy, Default)]
 struct FrameSample {
     servo_paint_ns: u64,
+    surface_present_ns: u64,
     readback_ns: u64,
     dirty_compare_ns: u64,
     ipc_send_ns: u64,
@@ -426,6 +437,7 @@ impl FrameMetrics {
             "frames": samples.len(),
             "unchanged_frames": unchanged_frames,
             "servo_paint": summary(samples.iter().map(|s| s.servo_paint_ns).collect()),
+            "iosurface_present": summary(samples.iter().map(|s| s.surface_present_ns).collect()),
             "gpu_readback": summary(samples.iter().map(|s| s.readback_ns).collect()),
             "dirty_compare_and_copy": summary(samples.iter().map(|s| s.dirty_compare_ns).collect()),
             "ipc_write_and_flush": summary(samples.iter().map(|s| s.ipc_send_ns).collect()),
@@ -1031,7 +1043,10 @@ impl WebViewDelegate for Page {
         }
         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
             if !self.ready.replace(true) {
-                message(self.id, json!({"event":"ready"}));
+                message(
+                    self.id,
+                    json!({"event":"ready","iosurface":cfg!(target_os = "macos")}),
+                );
                 return;
             }
             self.loading.set(false);
@@ -1285,6 +1300,10 @@ struct HostView {
     styles: Vec<Rc<servo::user_contents::UserStyleSheet>>,
     frames_paused: bool,
     awaiting_frame: bool,
+    #[cfg(target_os = "macos")]
+    surface_stream: Option<iosurface::SendRight>,
+    #[cfg(target_os = "macos")]
+    surface_probe: bool,
     frame_buffer: Option<frame_buffer::FrameBuffer>,
     readback: Vec<u8>,
     frame_metrics: FrameMetrics,
@@ -1424,6 +1443,10 @@ impl HostView {
             styles: Vec::new(),
             frames_paused: false,
             awaiting_frame: false,
+            #[cfg(target_os = "macos")]
+            surface_stream: None,
+            #[cfg(target_os = "macos")]
+            surface_probe: false,
             frame_buffer: None,
             readback: Vec::new(),
             frame_metrics: FrameMetrics::new(),
@@ -1505,7 +1528,8 @@ impl HostView {
                 if paused {
                     // Hidden pages no longer need a full-size readback buffer, frame map, or
                     // software surface. Drop their CPU-side pixel storage immediately.
-                    self.awaiting_frame = false;
+                    // 共享纹理仍可能由 Qt 使用，暂停期间也必须等到它的回执。
+                    self.awaiting_frame &= self.using_iosurface();
                     self.readback = Vec::new();
                     self.frame_buffer = None;
                     view.resize(PhysicalSize::new(1, 1));
@@ -1528,6 +1552,26 @@ impl HostView {
             } => {
                 self.frame_buffer = frame_buffer::FrameBuffer::open(&name, capacity, generation);
             }
+            #[cfg(target_os = "macos")]
+            Command::SurfaceStream { service } => {
+                let previous = self.using_iosurface();
+                self.surface_stream = service.as_deref().and_then(iosurface::SendRight::connect);
+                if previous != self.using_iosurface() {
+                    // 避免启动期间或回退前的另一种传输方式混入本轮统计。
+                    self.frame_metrics.samples.clear();
+                    self.frame_metrics.unchanged_frames = 0;
+                }
+                self.surface_probe = false;
+                if self.surface_stream.is_some() {
+                    self.readback = Vec::new();
+                    self.frame_buffer = None;
+                } else if service.is_some() {
+                    message(view_id, json!({"event":"surface_failed"}));
+                }
+                page.dirty.set(true);
+            }
+            #[cfg(target_os = "macos")]
+            Command::SurfaceProbe { enabled } => self.surface_probe = enabled,
             Command::Presented => self.awaiting_frame = false,
             Command::Load { url, zoom } => {
                 let allowed = if page.remote {
@@ -1853,6 +1897,13 @@ impl HostView {
         }
         Ok(())
     }
+    fn using_iosurface(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.surface_stream.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     fn paint(&mut self) -> Result<(), Box<dyn Error>> {
         if !self.frames_paused && !self.awaiting_frame && self.page.dirty.replace(false) {
             let metrics_enabled = self.frame_metrics.enabled;
@@ -1869,6 +1920,56 @@ impl HostView {
             // `prepare_for_rendering` binds Servo's current framebuffer. Rebind after painting
             // because page rendering may leave another framebuffer selected.
             context.prepare_for_rendering();
+            #[cfg(target_os = "macos")]
+            if let Some(stream) = &self.surface_stream {
+                // 仅在长卡片切换可见带时检查左上角的标记。
+                let probe_started = (metrics_enabled && self.surface_probe).then(Instant::now);
+                let pixel = self.surface_probe.then(|| {
+                    let mut rgba = [0; 4];
+                    context.gleam_gl_api().read_pixels_into_buffer(
+                        0,
+                        size.height as i32 - 1,
+                        1,
+                        1,
+                        gleam::gl::RGBA,
+                        gleam::gl::UNSIGNED_BYTE,
+                        &mut rgba,
+                    );
+                    rgba
+                });
+                let readback_ns =
+                    probe_started.map_or(0, |start| start.elapsed().as_nanos() as u64);
+                let present_started = metrics_enabled.then(Instant::now);
+                if context
+                    .present_iosurface()
+                    .is_ok_and(|surface| stream.send_surface(surface.0.create_mach_port()))
+                {
+                    self.awaiting_frame = true;
+                    let mut event = json!({
+                        "event":"surface_frame", "width":size.width, "height":size.height,
+                        "pixel":pixel,
+                    });
+                    if metrics_enabled {
+                        event["sent_at_unix_ns"] = json!(unix_time_ns());
+                    }
+                    message(self.page.id, event);
+                    if let Some(start) = present_started {
+                        let sample = FrameSample {
+                            servo_paint_ns,
+                            readback_ns,
+                            surface_present_ns: start.elapsed().as_nanos() as u64,
+                            ..Default::default()
+                        };
+                        if let Some(summary) = self.frame_metrics.record(self.page.id, sample) {
+                            message(self.page.id, summary);
+                        }
+                    }
+                } else {
+                    self.surface_stream = None;
+                    message(self.page.id, json!({"event":"surface_failed"}));
+                }
+                return Ok(());
+            }
             let width = size.width as usize;
             let height = size.height as usize;
             let len = width
@@ -1933,6 +2034,7 @@ impl HostView {
                                     readback_ns,
                                     dirty_compare_ns,
                                     ipc_send_ns,
+                                    surface_present_ns: 0,
                                     dirty_rows: (end_row - first_row) as u64,
                                     dirty_pixels: ((end_row - first_row) * (end_col - first_col))
                                         as u64,
@@ -1954,6 +2056,7 @@ impl HostView {
                                     readback_ns,
                                     dirty_compare_ns,
                                     ipc_send_ns,
+                                    surface_present_ns: 0,
                                     dirty_rows: size.height as u64,
                                     dirty_pixels: (size.width as u64) * (size.height as u64),
                                 },
@@ -2312,6 +2415,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 "remote": page.remote,
                                 "paused": view.frames_paused,
                                 "awaiting_frame": view.awaiting_frame,
+                                "iosurface": view.using_iosurface(),
                                 "readback_bytes": view.readback.len(),
                                 "frame_buffer_bytes": view
                                     .frame_buffer

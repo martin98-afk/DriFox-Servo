@@ -1161,6 +1161,11 @@ impl Device {
         }
     }
 
+    #[cfg(windows)]
+    pub fn shared_handle(&self, surface: &Surface) -> Option<usize> {
+        surface.share_handle().map(|handle| handle as usize)
+    }
+
     /// Returns the OpenGL texture object containing the contents of this surface.
     ///
     /// It is only legal to read from, not write to, this texture object.
