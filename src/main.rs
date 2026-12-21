@@ -456,6 +456,20 @@ fn unix_time_ns() -> u128 {
         .as_nanos()
 }
 
+#[cfg(target_os = "macos")]
+fn release_allocator_pressure() {
+    // macOS 可能继续驻留已经释放的大型 WebView 堆。页面销毁完成后批量请求 malloc zones 归还空闲页。
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_allocator_pressure() {}
+
 fn init_output() -> io::Result<()> {
     // 引擎及 DevTools 的文本日志不能混入 Qt 的二进制帧协议。
     #[cfg(unix)]
@@ -2438,6 +2452,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shared = args.iter().any(|arg| arg == "--shared");
     let mut graphics = HostGraphics::default();
     let mut views = BTreeMap::new();
+    let mut closed_views_since_pressure = 0u8;
+    let mut allocator_pressure_pending = false;
     if !shared {
         views.insert(0, HostView::new(0, remote, &engine, &mut graphics)?);
     }
@@ -2585,7 +2601,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Command::CloseView if shared => {
-                    views.remove(&view_id);
+                    if views.remove(&view_id).is_some() {
+                        closed_views_since_pressure += 1;
+                        if closed_views_since_pressure >= 5 {
+                            closed_views_since_pressure = 0;
+                            allocator_pressure_pending = true;
+                        }
+                    }
                 }
                 command => {
                     if let Some(view) = views.get_mut(&view_id) {
@@ -2597,6 +2619,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             },
         }
         engine.spin_event_loop();
+        if allocator_pressure_pending {
+            allocator_pressure_pending = false;
+            release_allocator_pressure();
+        }
         for view in views.values_mut() {
             view.paint()?;
         }

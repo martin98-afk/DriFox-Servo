@@ -122,6 +122,11 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 - Windows 使用 DXGI shared handle，Linux 使用 dma-buf，通过 Qt 原生 GPU surface 合成，减少小控件变化时的整帧 CPU 读回。
 - 共享纹理导入失败、软件渲染或缺少图形扩展时自动回退现有像素帧协议，并在 `debug_stats` 报告 `shared_texture` 类型。
 
+## v0.9.14
+
+- macOS 共享宿主每关闭五个 WebView 后，在 Servo 完成事件循环清理后调用系统 allocator pressure relief，归还空闲堆页，减少大页面反复开关时的 RSS 高水位累积。
+- Windows 和 Linux 保持现有 allocator 行为。
+
 ## v0.9.12
 
 - 开放全部 Servo 偏好配置：`--prefs <文件>` / `--prefs-json <JSON>` / 环境变量 `DRIFOX_SERVO_PREFS` 覆盖任意 `servo::Preferences` 字段，`--dump-prefs` 输出生效值，协议新增 `get_prefs` / `set_prefs`。
