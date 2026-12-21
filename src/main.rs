@@ -1471,7 +1471,9 @@ impl HostView {
             awaiting_frame: false,
             #[cfg(target_os = "macos")]
             surface_stream: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            surface_stream: None,
+            #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
             surface_probe: false,
             frame_buffer: None,
             readback: Vec::new(),
