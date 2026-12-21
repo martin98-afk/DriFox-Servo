@@ -35,6 +35,8 @@ mod frame_buffer;
 mod frame_buffer;
 #[cfg(target_os = "macos")]
 mod iosurface;
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+mod shared_surface;
 mod location;
 
 /// Python 侧的输入法组词阶段（与 servo 0.8 的 CompositionState 协议保持一致）。
@@ -203,11 +205,11 @@ enum Command {
         capacity: usize,
         generation: u64,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
     SurfaceStream {
         service: Option<String>,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
     SurfaceProbe {
         enabled: bool,
     },
@@ -1045,7 +1047,19 @@ impl WebViewDelegate for Page {
             if !self.ready.replace(true) {
                 message(
                     self.id,
-                    json!({"event":"ready","iosurface":cfg!(target_os = "macos")}),
+                    json!({
+                        "event":"ready",
+                        "iosurface":cfg!(target_os = "macos"),
+                        "shared_texture": if cfg!(target_os = "macos") {
+                            "iosurface"
+                        } else if cfg!(windows) {
+                            "dxgi"
+                        } else if cfg!(unix) {
+                            "dmabuf"
+                        } else {
+                            ""
+                        },
+                    }),
                 );
                 return;
             }
@@ -1302,7 +1316,9 @@ struct HostView {
     awaiting_frame: bool,
     #[cfg(target_os = "macos")]
     surface_stream: Option<iosurface::SendRight>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    surface_stream: Option<shared_surface::SendRight>,
+    #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
     surface_probe: bool,
     frame_buffer: Option<frame_buffer::FrameBuffer>,
     readback: Vec<u8>,
@@ -1312,6 +1328,16 @@ struct HostView {
     focused: bool,
     dark_theme: Option<bool>,
     accessibility_active: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn connect_surface_stream(service: &str) -> Option<iosurface::SendRight> {
+    iosurface::SendRight::connect(service)
+}
+
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+fn connect_surface_stream(service: &str) -> Option<shared_surface::SendRight> {
+    shared_surface::SendRight::connect(service)
 }
 
 // 只有 WGL 仍在使用时才切换；显式软件档或 WARP 自身的错误直接返回。
@@ -1552,10 +1578,10 @@ impl HostView {
             } => {
                 self.frame_buffer = frame_buffer::FrameBuffer::open(&name, capacity, generation);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
             Command::SurfaceStream { service } => {
                 let previous = self.using_iosurface();
-                self.surface_stream = service.as_deref().and_then(iosurface::SendRight::connect);
+                self.surface_stream = service.as_deref().and_then(connect_surface_stream);
                 if previous != self.using_iosurface() {
                     // 避免启动期间或回退前的另一种传输方式混入本轮统计。
                     self.frame_metrics.samples.clear();
@@ -1570,7 +1596,7 @@ impl HostView {
                 }
                 page.dirty.set(true);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
             Command::SurfaceProbe { enabled } => self.surface_probe = enabled,
             Command::Presented => self.awaiting_frame = false,
             Command::Load { url, zoom } => {
@@ -1900,8 +1926,20 @@ impl HostView {
     fn using_iosurface(&self) -> bool {
         #[cfg(target_os = "macos")]
         return self.surface_stream.is_some();
-        #[cfg(not(target_os = "macos"))]
-        false
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        return self.surface_stream.is_some();
+    }
+
+    fn shared_texture_kind(&self) -> Option<&'static str> {
+        if !self.using_iosurface() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        return Some("iosurface");
+        #[cfg(windows)]
+        return Some("dxgi");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        return Some("dmabuf");
     }
 
     fn paint(&mut self) -> Result<(), Box<dyn Error>> {
@@ -1949,6 +1987,69 @@ impl HostView {
                         "event":"surface_frame", "width":size.width, "height":size.height,
                         "pixel":pixel,
                     });
+                    if metrics_enabled {
+                        event["sent_at_unix_ns"] = json!(unix_time_ns());
+                    }
+                    message(self.page.id, event);
+                    if let Some(start) = present_started {
+                        let sample = FrameSample {
+                            servo_paint_ns,
+                            readback_ns,
+                            surface_present_ns: start.elapsed().as_nanos() as u64,
+                            ..Default::default()
+                        };
+                        if let Some(summary) = self.frame_metrics.record(self.page.id, sample) {
+                            message(self.page.id, summary);
+                        }
+                    }
+                } else {
+                    self.surface_stream = None;
+                    message(self.page.id, json!({"event":"surface_failed"}));
+                }
+                return Ok(());
+            }
+            #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+            if let Some(stream) = &self.surface_stream {
+                let probe_started = (metrics_enabled && self.surface_probe).then(Instant::now);
+                let pixel = self.surface_probe.then(|| {
+                    let mut rgba = [0; 4];
+                    context.gleam_gl_api().read_pixels_into_buffer(
+                        0,
+                        size.height as i32 - 1,
+                        1,
+                        1,
+                        gleam::gl::RGBA,
+                        gleam::gl::UNSIGNED_BYTE,
+                        &mut rgba,
+                    );
+                    rgba
+                });
+                let readback_ns =
+                    probe_started.map_or(0, |start| start.elapsed().as_nanos() as u64);
+                let present_started = metrics_enabled.then(Instant::now);
+                let frame = context
+                    .present_shared_surface()
+                    .ok()
+                    .and_then(|surface| stream.publish(surface));
+                if let Some(frame) = frame {
+                    self.awaiting_frame = true;
+                    let mut event = json!({
+                        "event": "surface_frame",
+                        "width": size.width,
+                        "height": size.height,
+                        "pixel": pixel,
+                    });
+                    #[cfg(windows)]
+                    {
+                        event["handle"] = json!(frame.handle);
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        event["fourcc"] = json!(frame.fourcc);
+                        event["stride"] = json!(frame.stride);
+                        event["offset"] = json!(frame.offset);
+                        event["modifier"] = json!(frame.modifier);
+                    }
                     if metrics_enabled {
                         event["sent_at_unix_ns"] = json!(unix_time_ns());
                     }
@@ -2416,6 +2517,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 "paused": view.frames_paused,
                                 "awaiting_frame": view.awaiting_frame,
                                 "iosurface": view.using_iosurface(),
+                                "shared_texture": view.shared_texture_kind(),
                                 "readback_bytes": view.readback.len(),
                                 "frame_buffer_bytes": view
                                     .frame_buffer

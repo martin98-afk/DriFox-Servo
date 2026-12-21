@@ -1,6 +1,6 @@
 # DriFox Servo Host
 
-DriFox 内部页面的 Servo 渲染进程。Qt 宿主通过 stdin/stdout 逐行 JSON 通信，画面经共享内存（Windows）或临时文件映射（Unix）回传。
+DriFox 内部页面的 Servo 渲染进程。Qt 通过 stdin 发送逐行 JSON 命令，stdout 回传带帧头的事件和像素。macOS 使用 IOSurface，Windows 使用 DXGI shared handle，Linux 使用 dma-buf。原生共享失败时回退到现有像素传输。
 
 本仓库是 DriFox 主仓 `native/servo-host` 的发布镜像，只包含这一个 Rust crate，用于三平台构建与本地调试。
 
@@ -14,16 +14,35 @@ src/controls.rs      # 表单控件状态
 src/location.rs      # 地址栏状态
 src/frame_buffer.rs  # Windows 共享内存帧缓冲
 src/unix_frame_buffer.rs
+src/iosurface.rs     # macOS 共享表面的 Mach 发送权
+src/shared_surface.rs # Windows DXGI 与 Linux dma-buf 传输
 vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 ```
 
 ## 协议
 
 - 输入：stdin 每行一个 JSON 对象，`{"view_id": 0, "command": "...", ...}`，命令表见 `src/main.rs` 的 `Command` 枚举。
-- 输出：stdout 每行一个 JSON 事件，例如 `{"view_id":0,"event":"ready"}`。
+- 输出帧头为小端 u32 的负载长度、宽、高，共享进程在前面附加一个 u32 视图编号。宽高均为零表示 JSON 事件。
 - 启动参数：`--remote`（外部网页模式，启用代理/地理位置/通知）、`--transparent`、`--shared`（多视图）、`--prefs <文件>` / `--prefs-json <JSON>`（覆盖 Servo Preferences）、`--dump-prefs`（打印生效偏好后退出）。
 - 环境变量：`DRIFOX_SERVO_PROFILE`（存储目录）、`DRIFOX_SERVO_DEVTOOLS_PORT`（仅 `--remote`）、`DRIFOX_SERVO_PREFS`（JSON 字符串或文件路径，覆盖 Servo Preferences）。
 - 偏好覆盖：键为 `servo::Preferences` 字段名（snake_case），值按字段类型校验，未知字段直接报错；`--dump-prefs` 输出全部字段与当前默认值。协议命令 `get_prefs` / `set_prefs` 可在运行时读取/更新（线程池、`layout_threads`、JS 引擎等启动时读取的偏好需重启宿主才生效）。
+
+### macOS 纹理协商
+
+`ready.iosurface=true` 表示支持共享纹理。配套的 Servo 源码需要提供 `SoftwareRenderingContext::present_iosurface`。默认输出像素帧，兼容旧客户端。
+
+1. Qt 按视图注册随机命名的 `org.drifox.surface.*` 接收端口，通过 `surface_stream` 发送 `service`。宿主成功连接后释放该页的读回缓冲和 mmap。
+2. 宿主完成 GPU 绘制，交换前后缓冲，先发送带 IOSurface 端口的 Mach 消息，再发送 `surface_frame` 事件。事件包含 `width`、`height` 和可选的 `pixel`。仅在 `surface_probe.enabled` 开启时采样左上角一个 RGBA 像素。
+3. 每个视图限制一帧在途。Qt 必须消费对应的 Mach 消息，完成 GPU 读取或丢弃过期帧后发送 `presented`。暂停也需要确认在途的共享帧。
+4. 连接或发送出错时宿主通知 `surface_failed`，此事件无需回执。接收或合成失败时 Qt 同样可以主动回退。Qt 先发新的 `frame_buffer`，再发 `surface_stream` 并将 `service` 置为 null，触发完整重绘。有在途帧时还需确认该帧。
+
+通过 `debug_stats` 的 `views[].iosurface` 检查是否已经启用。普通共享帧不会产生整帧 CPU 读回。显式截图沿用原有协议。
+
+### Windows 与 Linux 原生共享
+
+`ready.shared_texture` 在 Windows 返回 `dxgi`，在 Linux 返回 `dmabuf`。Qt 按视图创建私有接收端，使用 `surface_stream` 协商。Windows 事件携带 `handle`，Qt ANGLE 通过 `eglCreatePbufferFromClientBuffer` 导入。Linux 事件携带 `fourcc`、`stride`、`offset` 和 `modifier`，文件描述符通过 Unix datagram 的 `SCM_RIGHTS` 传递，Qt 使用 dma-buf EGL image 导入。只支持单平面 32 位 RGBA/BGRA surface。
+
+Windows WARP、Linux 软件 rasterizer、缺少 EGL/ANGLE 导入扩展或导入失败时会自动回退像素帧。设置 `DRIFOX_SERVO_SHARED_TEXTURE=0` 可在启动前关闭所有平台的共享纹理。当前平台无法提供 native GPU surface 时，协议仍保持原有 `frame` 和共享内存路径。
 
 ## 构建
 
@@ -97,6 +116,11 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v0.9.13
+
+- Windows 使用 DXGI shared handle，Linux 使用 dma-buf，通过 Qt 原生 GPU surface 合成，减少小控件变化时的整帧 CPU 读回。
+- 共享纹理导入失败、软件渲染或缺少图形扩展时自动回退现有像素帧协议，并在 `debug_stats` 报告 `shared_texture` 类型。
 
 ## v0.9.12
 

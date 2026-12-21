@@ -1162,6 +1162,7 @@ impl Device {
     }
 
     #[cfg(windows)]
+    /// Returns the DXGI shared handle associated with a generic surface.
     pub fn shared_handle(&self, surface: &Surface) -> Option<usize> {
         surface.share_handle().map(|handle| handle as usize)
     }

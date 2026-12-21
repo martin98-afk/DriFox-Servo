@@ -38,14 +38,7 @@ mod platform {
     type EGLDisplay = *mut std::ffi::c_void;
     type EGLImage = *mut std::ffi::c_void;
     type Query = unsafe extern "C" fn(EGLDisplay, EGLImage, *mut i32, *mut i32, *mut i64) -> u32;
-    type Export = unsafe extern "C" fn(
-        EGLDisplay,
-        EGLImage,
-        *mut i32,
-        *mut i32,
-        *mut i32,
-        *mut i32,
-    ) -> u32;
+    type Export = unsafe extern "C" fn(EGLDisplay, EGLImage, *mut i32, *mut i32, *mut i32) -> u32;
 
     #[derive(Clone, Copy)]
     pub struct Frame {
@@ -79,8 +72,10 @@ mod platform {
             if display.is_null() {
                 return None;
             }
-            let query: Query = unsafe { std::mem::transmute(load_symbol("eglExportDMABUFImageQueryMESA")?) };
-            let export: Export = unsafe { std::mem::transmute(load_symbol("eglExportDMABUFImageMESA")?) };
+            let query: Query =
+                unsafe { std::mem::transmute(load_symbol("eglExportDMABUFImageQueryMESA")?) };
+            let export: Export =
+                unsafe { std::mem::transmute(load_symbol("eglExportDMABUFImageMESA")?) };
             let mut fourcc = 0;
             let mut planes = 0;
             let mut modifier = 0i64;
@@ -107,7 +102,6 @@ mod platform {
                     &mut fd,
                     &mut stride,
                     &mut offset,
-                    std::ptr::null_mut(),
                 )
             } == 0
                 || fd < 0
@@ -129,11 +123,13 @@ mod platform {
 
     fn load_symbol(name: &str) -> Option<*mut std::ffi::c_void> {
         let name = CString::new(name).ok()?;
-        let handle = unsafe { libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY) };
+        let library = CString::new("libEGL.so.1").ok()?;
+        let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_LAZY) };
         if handle.is_null() {
             return None;
         }
-        Some(unsafe { libc::dlsym(handle, name.as_ptr()) })
+        let symbol = unsafe { libc::dlsym(handle, name.as_ptr()) };
+        (!symbol.is_null()).then_some(symbol)
     }
 
     fn send_fd(socket: &UnixDatagram, fd: RawFd) -> bool {

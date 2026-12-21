@@ -87,6 +87,7 @@ where
     }
 
     #[cfg(windows)]
+    /// Returns a DXGI shared handle for a surface when the selected backend supports it.
     pub fn shared_handle(&self, surface: &Surface<Def, Alt>) -> Option<usize> {
         match (self, surface) {
             (Device::Default(device), Surface::Default(surface)) => device.shared_handle(surface),
@@ -96,6 +97,7 @@ where
     }
 
     #[cfg(unix)]
+    /// Returns the EGLImage identity associated with an EGL-backed surface.
     pub fn egl_image_id(&self, surface: &Surface<Def, Alt>) -> Option<usize> {
         match (self, surface) {
             (Device::Default(device), Surface::Default(surface)) => device.egl_image_id(surface),
