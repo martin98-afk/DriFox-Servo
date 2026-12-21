@@ -147,6 +147,13 @@ enum Command {
     DebugStats {
         id: u64,
     },
+    GetPrefs {
+        id: u64,
+    },
+    SetPrefs {
+        id: u64,
+        prefs: serde_json::Map<String, Value>,
+    },
     ExportSvg {
         svg: String,
         background: [u8; 3],
@@ -1490,7 +1497,9 @@ impl HostView {
             | Command::CreateView
             | Command::CloseView
             | Command::MemoryReport { .. }
-            | Command::DebugStats { .. } => {}
+            | Command::DebugStats { .. }
+            | Command::GetPrefs { .. }
+            | Command::SetPrefs { .. } => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
                 if paused {
@@ -1980,46 +1989,89 @@ impl servo::ServoDelegate for DebugServer {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    init_output()?;
-    let (tx, rx) = mpsc::channel();
-    let waker = Waker {
-        tx: tx.clone(),
-        queued: Default::default(),
-    };
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines().map_while(Result::ok) {
-            match serde_json::from_str(&line) {
-                Ok(cmd) => {
-                    if tx.send(Event::Command(cmd)).is_err() {
-                        return;
-                    }
-                }
-                Err(err) => eprintln!("Invalid host command: {err}"),
-            }
-        }
-        let _ = tx.send(Event::Command(Request {
-            view_id: 0,
-            command: Command::Close,
-        }));
-    });
-    // GStreamer 的 downloadbuffer 用 g_get_user_cache_dir() 放临时文件；低完整性宿主
-    // 写不进默认的 INetCache，改指向 profile 内的可写目录（需在 GStreamer 初始化前设置）。
-    if std::env::var_os("XDG_CACHE_HOME").is_none() {
-        let cache_dir = std::env::var_os("DRIFOX_SERVO_PROFILE")
-            .map(|profile| std::path::PathBuf::from(profile).join("tmp"))
-            .or_else(|| std::env::var_os("TEMP").map(std::path::PathBuf::from));
-        if let Some(cache_dir) = cache_dir {
-            let _ = std::fs::create_dir_all(&cache_dir);
-            unsafe { std::env::set_var("XDG_CACHE_HOME", &cache_dir) };
+/// 把 JSON 覆盖项合并进 Servo Preferences；未知字段或类型不符时报错且不改动原值。
+fn apply_pref_overrides(
+    preferences: &mut servo::Preferences,
+    overrides: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    if overrides.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut base =
+        serde_json::to_value(&*preferences).map_err(|e| format!("偏好序列化失败: {e}"))?;
+    let map = base
+        .as_object_mut()
+        .ok_or_else(|| "偏好序列化结果不是对象".to_string())?;
+    for key in overrides.keys() {
+        if !map.contains_key(key) {
+            return Err(format!(
+                "未知偏好 {key}（可用 --dump-prefs 查看全部可配置项）"
+            ));
         }
     }
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let opts = servo::Opts {
-        storage_directory: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
-        ..servo::Opts::default()
+    let mut applied = Vec::with_capacity(overrides.len());
+    for (key, value) in overrides {
+        map.insert(key.clone(), value.clone());
+        applied.push(key.clone());
+    }
+    *preferences = serde_json::from_value(base).map_err(|e| format!("偏好覆盖无效: {e}"))?;
+    Ok(applied)
+}
+
+/// 读取偏好覆盖：DRIFOX_SERVO_PREFS（JSON 字符串或文件路径）、--prefs <文件>、
+/// --prefs-json <JSON>；后面的来源覆盖前面的。
+fn load_pref_overrides(args: &[String]) -> Result<serde_json::Map<String, Value>, String> {
+    let mut overrides = serde_json::Map::new();
+    let mut merge = |text: &str, source: &str| -> Result<(), String> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| format!("{source} 不是有效 JSON: {e}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{source} 必须是 JSON 对象"))?;
+        for (key, value) in object {
+            overrides.insert(key.clone(), value.clone());
+        }
+        Ok(())
     };
-    let remote = std::env::args().nth(1).as_deref() == Some("--remote");
+    if let Ok(raw) = std::env::var("DRIFOX_SERVO_PREFS") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            if raw.starts_with('{') {
+                merge(raw, "DRIFOX_SERVO_PREFS")?;
+            } else {
+                let text = std::fs::read_to_string(raw)
+                    .map_err(|e| format!("读取 DRIFOX_SERVO_PREFS 文件 {raw} 失败: {e}"))?;
+                merge(&text, raw)?;
+            }
+        }
+    }
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if flag == "--prefs" || flag == "--prefs-json" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("{flag} 缺少参数"))?;
+            if flag == "--prefs" {
+                let text = std::fs::read_to_string(value)
+                    .map_err(|e| format!("读取偏好文件 {value} 失败: {e}"))?;
+                merge(&text, value)?;
+            } else {
+                merge(value, "--prefs-json")?;
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(overrides)
+}
+
+fn build_preferences(
+    args: &[String],
+    remote: bool,
+    debug_port: Option<u16>,
+) -> Result<servo::Preferences, String> {
     #[cfg(windows)]
     let mut preferences = font_preferences();
     #[cfg(not(windows))]
@@ -2065,14 +2117,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     // 内置浏览器等远程页按整页体量太重，收紧到 8 步：更早的条目仍可后退，但 trim_history 已把
     // 其 pipeline 淘汰成待重载，退到那里会整页重载。本地页靠重建 WebView 已不保留历史。
     preferences.session_history_max_length = 8;
-    let debug_port = if remote {
-        std::env::var("DRIFOX_SERVO_DEVTOOLS_PORT")
-            .ok()
-            .and_then(|p| p.parse::<u16>().ok())
-            .filter(|p| *p > 0)
-    } else {
-        None
-    };
     if let Some(port) = debug_port {
         preferences.devtools_server_enabled = true;
         preferences.devtools_server_listen_address = format!("127.0.0.1:{port}");
@@ -2101,9 +2145,75 @@ fn run() -> Result<(), Box<dyn Error>> {
         preferences.network_https_proxy_uri = https_proxy;
         preferences.network_http_no_proxy = format!("localhost,127.0.0.1,::1,{bypass}");
     }
-    if std::env::args().any(|arg| arg == "--transparent") {
+    if args.iter().any(|arg| arg == "--transparent") {
         preferences.shell_background_color_rgba = [0.0; 4];
     }
+    let overrides = load_pref_overrides(args)?;
+    let applied = apply_pref_overrides(&mut preferences, &overrides)?;
+    if !applied.is_empty() {
+        eprintln!(
+            "Servo: 应用偏好覆盖 {} 项: {}",
+            applied.len(),
+            applied.join(", ")
+        );
+    }
+    Ok(preferences)
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let remote = args.get(1).map(String::as_str) == Some("--remote");
+    let debug_port = if remote {
+        std::env::var("DRIFOX_SERVO_DEVTOOLS_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+    } else {
+        None
+    };
+    let preferences = build_preferences(&args, remote, debug_port)?;
+    if args.iter().any(|arg| arg == "--dump-prefs") {
+        println!("{}", serde_json::to_string_pretty(&preferences)?);
+        return Ok(());
+    }
+    init_output()?;
+    let (tx, rx) = mpsc::channel();
+    let waker = Waker {
+        tx: tx.clone(),
+        queued: Default::default(),
+    };
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            match serde_json::from_str(&line) {
+                Ok(cmd) => {
+                    if tx.send(Event::Command(cmd)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => eprintln!("Invalid host command: {err}"),
+            }
+        }
+        let _ = tx.send(Event::Command(Request {
+            view_id: 0,
+            command: Command::Close,
+        }));
+    });
+    // GStreamer 的 downloadbuffer 用 g_get_user_cache_dir() 放临时文件；低完整性宿主
+    // 写不进默认的 INetCache，改指向 profile 内的可写目录（需在 GStreamer 初始化前设置）。
+    if std::env::var_os("XDG_CACHE_HOME").is_none() {
+        let cache_dir = std::env::var_os("DRIFOX_SERVO_PROFILE")
+            .map(|profile| std::path::PathBuf::from(profile).join("tmp"))
+            .or_else(|| std::env::var_os("TEMP").map(std::path::PathBuf::from));
+        if let Some(cache_dir) = cache_dir {
+            let _ = std::fs::create_dir_all(&cache_dir);
+            unsafe { std::env::set_var("XDG_CACHE_HOME", &cache_dir) };
+        }
+    }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let opts = servo::Opts {
+        storage_directory: std::env::var_os("DRIFOX_SERVO_PROFILE").map(Into::into),
+        ..servo::Opts::default()
+    };
     let builder = ServoBuilder::default().preferences(preferences);
     if let Some(profile) = &opts.storage_directory {
         for store in ["clientstorage", "cachestorage"] {
@@ -2119,7 +2229,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     if debug_port.is_some() {
         engine.set_delegate(debug_server.clone());
     }
-    let shared = std::env::args().any(|arg| arg == "--shared");
+    let shared = args.iter().any(|arg| arg == "--shared");
     let mut graphics = HostGraphics::default();
     let mut views = BTreeMap::new();
     if !shared {
@@ -2232,6 +2342,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }),
                     );
                 }
+                Command::GetPrefs { id } => {
+                    let value =
+                        serde_json::to_value(&*servo::prefs::get()).unwrap_or(Value::Null);
+                    message(view_id, json!({"event":"result","id":id,"value":value}));
+                }
+                Command::SetPrefs { id, prefs } => {
+                    let mut current = (*servo::prefs::get()).clone();
+                    match apply_pref_overrides(&mut current, &prefs) {
+                        Ok(applied) => {
+                            servo::prefs::set(current);
+                            message(
+                                view_id,
+                                json!({"event":"result","id":id,"value":{"applied":applied}}),
+                            );
+                        }
+                        Err(error) => message(
+                            view_id,
+                            json!({"event":"result","id":id,"value":{"error":error}}),
+                        ),
+                    }
+                }
                 Command::CreateView if shared && view_id != 0 => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = views.entry(view_id)
                     {
@@ -2268,6 +2399,41 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn pref_overrides_apply_and_reject_unknown_keys() {
+    let mut preferences = servo::Preferences::default();
+    let mut overrides = serde_json::Map::new();
+    overrides.insert("thread_pool_webrender_workers_max".into(), json!(1));
+    overrides.insert("dom_fontface_enabled".into(), json!(true));
+    let applied = apply_pref_overrides(&mut preferences, &overrides).unwrap();
+    assert_eq!(applied.len(), 2);
+    assert!(applied
+        .iter()
+        .any(|key| key == "thread_pool_webrender_workers_max"));
+    assert_eq!(preferences.thread_pool_webrender_workers_max, 1);
+    assert!(preferences.dom_fontface_enabled);
+
+    let mut unknown = serde_json::Map::new();
+    unknown.insert("no_such_pref".into(), json!(true));
+    assert!(apply_pref_overrides(&mut preferences, &unknown).is_err());
+
+    let mut wrong_type = serde_json::Map::new();
+    wrong_type.insert("thread_pool_webrender_workers_max".into(), json!("many"));
+    assert!(apply_pref_overrides(&mut preferences, &wrong_type).is_err());
+    assert_eq!(preferences.thread_pool_webrender_workers_max, 1);
+}
+
+#[test]
+fn pref_overrides_parse_from_cli_json() {
+    let args = vec![
+        "drifox-servo-host".to_string(),
+        "--prefs-json".to_string(),
+        r#"{"js_mem_max":64}"#.to_string(),
+    ];
+    let overrides = load_pref_overrides(&args).unwrap();
+    assert_eq!(overrides.get("js_mem_max"), Some(&json!(64)));
 }
 
 fn main() {

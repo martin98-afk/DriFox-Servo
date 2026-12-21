@@ -21,8 +21,9 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 
 - 输入：stdin 每行一个 JSON 对象，`{"view_id": 0, "command": "...", ...}`，命令表见 `src/main.rs` 的 `Command` 枚举。
 - 输出：stdout 每行一个 JSON 事件，例如 `{"view_id":0,"event":"ready"}`。
-- 启动参数：`--remote`（外部网页模式，启用代理/地理位置/通知）、`--transparent`、`--shared`（多视图）。
-- 环境变量：`DRIFOX_SERVO_PROFILE`（存储目录）、`DRIFOX_SERVO_DEVTOOLS_PORT`（仅 `--remote`）。
+- 启动参数：`--remote`（外部网页模式，启用代理/地理位置/通知）、`--transparent`、`--shared`（多视图）、`--prefs <文件>` / `--prefs-json <JSON>`（覆盖 Servo Preferences）、`--dump-prefs`（打印生效偏好后退出）。
+- 环境变量：`DRIFOX_SERVO_PROFILE`（存储目录）、`DRIFOX_SERVO_DEVTOOLS_PORT`（仅 `--remote`）、`DRIFOX_SERVO_PREFS`（JSON 字符串或文件路径，覆盖 Servo Preferences）。
+- 偏好覆盖：键为 `servo::Preferences` 字段名（snake_case），值按字段类型校验，未知字段直接报错；`--dump-prefs` 输出全部字段与当前默认值。协议命令 `get_prefs` / `set_prefs` 可在运行时读取/更新（线程池、`layout_threads`、JS 引擎等启动时读取的偏好需重启宿主才生效）。
 
 ## 构建
 
@@ -96,6 +97,11 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v0.9.12
+
+- 开放全部 Servo 偏好配置：`--prefs <文件>` / `--prefs-json <JSON>` / 环境变量 `DRIFOX_SERVO_PREFS` 覆盖任意 `servo::Preferences` 字段，`--dump-prefs` 输出生效值，协议新增 `get_prefs` / `set_prefs`。
+- 同步官方 servo main 最新更新：GStreamer 后端懒初始化、WebGL 像素解包去冗余拷贝、磁盘缓存按插入顺序删除、FontFaceSet 字体清理修复、XR GlWindow Windows 修复、布局 `IndefiniteContainingBlock` 重构。
 
 ## v0.9.11
 
