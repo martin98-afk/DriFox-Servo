@@ -1417,13 +1417,19 @@ impl HostGraphics {
         }
         let initialize = || {
             #[cfg(windows)]
-            let context = if remote && std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() != Ok("warp") {
-                SoftwareRenderingContext::new_accelerated(size).or_else(|err| {
-                    eprintln!("Servo: accelerated surface failed ({err:?}), retrying default adapter");
+            let context = {
+                let setting = std::env::var("DRIFOX_SERVO_GRAPHICS");
+                let setting = setting.as_deref();
+                // 硬件 ANGLE 档要求本地页面也用硬件 D3D11，才能与 Qt ANGLE 共享 DXGI 纹理。
+                let accelerated = (remote || setting == Ok("accelerated")) && setting != Ok("warp");
+                if accelerated {
+                    SoftwareRenderingContext::new_accelerated(size).or_else(|err| {
+                        eprintln!("Servo: accelerated surface failed ({err:?}), retrying default adapter");
+                        SoftwareRenderingContext::new(size)
+                    })
+                } else {
                     SoftwareRenderingContext::new(size)
-                })
-            } else {
-                SoftwareRenderingContext::new(size)
+                }
             };
             #[cfg(not(windows))]
             let context = SoftwareRenderingContext::new(size);
