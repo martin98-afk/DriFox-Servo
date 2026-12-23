@@ -117,6 +117,10 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.17
+
+- 修复内联 SVG 属性值含 `<` 时整张 SVG 不绘制：patch xml5ever 0.40.0 的 XML 属性转义（原本属性模式只转义 `&` `'` `"`，漏了 XML AttValue 禁止的字面 `<`，序列化出的 data URL SVG 成了非法 XML，resvg 解析失败）。
+
 ## v0.9.13
 
 - Windows 使用 DXGI shared handle，Linux 使用 dma-buf，通过 Qt 原生 GPU surface 合成，减少小控件变化时的整帧 CPU 读回。

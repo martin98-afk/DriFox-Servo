@@ -1,6 +1,6 @@
 [package]
 name = "drifox-servo-host"
-version = "0.9.16"
+version = "0.9.17"
 edition = "2024"
 publish = false
 
@@ -40,6 +40,9 @@ surfman = { version = "0.14", features = ["sm-angle"] }
 # Surfman 0.14 的发布包会在 Windows 查询 WGL 扩展时短暂显示一个 640×480 窗口。
 [patch.crates-io]
 surfman = { path = "vendor/surfman" }
+# 上游 xml5ever 0.40.0 属性转义漏了 `<`（XML AttValue 不允许字面 `<`），
+# 内联 SVG 光栅化序列化出的 XML 会非法，整张 SVG 不绘制。
+xml5ever = { path = "../servo/third_party/xml5ever" }
 # 0.1.21 的代理隧道把普通 HTTP 的默认端口设为 443，固定到上游 #351 的修复。
 hyper-util = { git = "https://github.com/hyperium/hyper-util.git", rev = "b50228d56e06194115d613d78d0f26dd79c96e29" }
 
