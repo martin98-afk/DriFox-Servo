@@ -117,6 +117,10 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.18
+
+- 开放完整 cookie 接口：协议新增 `set_cookie`（支持整串 Set-Cookie 文本或 `name`、`value`、`domain`、`path`、`secure`、`http_only`、`same_site`、`max_age`、`expires`、`partitioned` 结构化字段）、`delete_cookie`、`clear_cookies`、`clear_session_cookies`；`get_cookies` 新增 `source`（`http`/`non_http`）并返回 `secure`、`http_only`、`same_site`、`expires`、`max_age`、`partitioned` 属性。
+
 ## v0.9.17
 
 - 修复内联 SVG 属性值含 `<` 时整张 SVG 不绘制：patch xml5ever 0.40.0 的 XML 属性转义（原本属性模式只转义 `&` `'` `"`，漏了 XML AttValue 禁止的字面 `<`，序列化出的 data URL SVG 成了非法 XML，resvg 解析失败）。

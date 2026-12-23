@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 surfman::declare_surfman!();
 
 use base64::Engine as _;
+use cookie::{Cookie, SameSite};
 use dpi::PhysicalSize;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -77,6 +78,49 @@ enum Command {
     },
     GetCookies {
         url: Url,
+        #[serde(default)]
+        source: Option<String>,
+        id: u64,
+    },
+    SetCookie {
+        url: Url,
+        #[serde(default)]
+        cookie: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        secure: Option<bool>,
+        #[serde(default)]
+        http_only: Option<bool>,
+        #[serde(default)]
+        same_site: Option<String>,
+        #[serde(default)]
+        max_age: Option<i64>,
+        #[serde(default)]
+        expires: Option<i64>,
+        #[serde(default)]
+        partitioned: Option<bool>,
+        id: u64,
+    },
+    DeleteCookie {
+        url: Url,
+        name: String,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        id: u64,
+    },
+    ClearCookies {
+        id: u64,
+    },
+    ClearSessionCookies {
         id: u64,
     },
     ControlReply {
@@ -796,6 +840,94 @@ fn dirty_rectangle_reuses_unchanged_columns() {
         Ok(Some((1, 1 + 1, 1, 2)))
     );
     assert_eq!(&target[(4 + 1) * 4..(4 + 2) * 4], &[9, 9, 9, 9]);
+}
+
+fn cookie_json(cookie: &Cookie<'static>) -> Value {
+    json!({
+        "name": cookie.name(),
+        "value": cookie.value(),
+        "domain": cookie.domain(),
+        "path": cookie.path(),
+        "secure": cookie.secure().unwrap_or(false),
+        "http_only": cookie.http_only().unwrap_or(false),
+        "same_site": cookie.same_site().map(|value| value.to_string().to_ascii_lowercase()),
+        "expires": cookie.expires_datetime().map(|time| time.unix_timestamp()),
+        "max_age": cookie.max_age().map(|duration| duration.whole_seconds()),
+        "partitioned": cookie.partitioned().unwrap_or(false),
+    })
+}
+
+/// 构造待写入的 cookie：可以传入整串 Set-Cookie 文本，或用结构化字段逐项指定。
+#[allow(clippy::too_many_arguments)]
+fn build_cookie(
+    raw: Option<String>,
+    name: Option<String>,
+    value: Option<String>,
+    domain: Option<String>,
+    path: Option<String>,
+    secure: Option<bool>,
+    http_only: Option<bool>,
+    same_site: Option<String>,
+    max_age: Option<i64>,
+    expires: Option<i64>,
+    partitioned: Option<bool>,
+) -> Result<Cookie<'static>, String> {
+    if let Some(raw) = raw {
+        if name.is_some()
+            || value.is_some()
+            || domain.is_some()
+            || path.is_some()
+            || secure.is_some()
+            || http_only.is_some()
+            || same_site.is_some()
+            || max_age.is_some()
+            || expires.is_some()
+            || partitioned.is_some()
+        {
+            return Err("cookie 字符串与结构化字段不能同时传入".to_string());
+        }
+        return Cookie::parse(raw)
+            .map(Cookie::into_owned)
+            .map_err(|error| format!("cookie 解析失败：{error}"));
+    }
+    let name = name.ok_or_else(|| "缺少 cookie 名称".to_string())?;
+    if name.is_empty() {
+        return Err("cookie 名称不能为空".to_string());
+    }
+    let mut builder = Cookie::build((name, value.unwrap_or_default()));
+    if let Some(domain) = domain {
+        builder = builder.domain(domain);
+    }
+    if let Some(path) = path {
+        builder = builder.path(path);
+    }
+    if let Some(secure) = secure {
+        builder = builder.secure(secure);
+    }
+    if let Some(http_only) = http_only {
+        builder = builder.http_only(http_only);
+    }
+    if let Some(same_site) = same_site {
+        let same_site = match same_site.to_ascii_lowercase().as_str() {
+            "strict" => SameSite::Strict,
+            "lax" => SameSite::Lax,
+            "none" => SameSite::None,
+            _ => return Err(format!("无效的 same_site：{same_site}")),
+        };
+        builder = builder.same_site(same_site);
+    }
+    if let Some(max_age) = max_age {
+        builder = builder.max_age(cookie::time::Duration::seconds(max_age));
+    }
+    if let Some(expires) = expires {
+        let expires = cookie::time::OffsetDateTime::from_unix_timestamp(expires)
+            .map_err(|_| format!("无效的 expires：{expires}"))?;
+        builder = builder.expires(expires);
+    }
+    if let Some(partitioned) = partitioned {
+        builder = builder.partitioned(partitioned);
+    }
+    Ok(builder.build())
 }
 
 fn message(view_id: u32, value: Value) {
@@ -1833,27 +1965,106 @@ impl HostView {
                     );
                 });
             }
-            Command::GetCookies { url, id } => {
+            Command::GetCookies { url, source, id } => {
+                let source = match source.as_deref() {
+                    None | Some("http") => servo::CookieSource::HTTP,
+                    Some("non_http") => servo::CookieSource::NonHTTP,
+                    Some(other) => {
+                        eprintln!("Servo: get_cookies rejected (invalid source: {other})");
+                        message(view_id, json!({"event":"result","id":id,"value":null}));
+                        return Ok(());
+                    }
+                };
                 // 异步版本：同步接口在渲染线程上阻塞等回复，会卡住当前帧。
                 // CookieSource::HTTP 不过滤 HttpOnly，登录态 cookie 需要它。
                 engine.site_data_manager().cookies_for_url_async(
                     url,
-                    servo::CookieSource::HTTP,
+                    source,
                     move |cookies| {
-                        let list: Vec<Value> = cookies
-                            .iter()
-                            .map(|cookie| {
-                                json!({
-                                    "name": cookie.name(),
-                                    "value": cookie.value(),
-                                    "domain": cookie.domain(),
-                                    "path": cookie.path(),
-                                })
-                            })
-                            .collect();
+                        let list: Vec<Value> = cookies.iter().map(cookie_json).collect();
                         message(view_id, json!({"event":"result","id":id,"value":list}));
                     },
                 );
+            }
+            Command::SetCookie {
+                url,
+                cookie,
+                name,
+                value,
+                domain,
+                path,
+                secure,
+                http_only,
+                same_site,
+                max_age,
+                expires,
+                partitioned,
+                id,
+            } => match build_cookie(
+                cookie,
+                name,
+                value,
+                domain,
+                path,
+                secure,
+                http_only,
+                same_site,
+                max_age,
+                expires,
+                partitioned,
+            ) {
+                Ok(cookie) => {
+                    let callback: Box<dyn FnOnce()> = Box::new(move || {
+                        message(view_id, json!({"event":"result","id":id,"value":true}));
+                    });
+                    engine
+                        .site_data_manager()
+                        .set_cookie_for_url(url, cookie, Some(callback));
+                }
+                Err(error) => {
+                    eprintln!("Servo: set_cookie rejected ({error})");
+                    message(view_id, json!({"event":"result","id":id,"value":false}));
+                }
+            },
+            Command::DeleteCookie {
+                url,
+                name,
+                domain,
+                path,
+                id,
+            } => {
+                if name.is_empty() {
+                    eprintln!("Servo: delete_cookie rejected (empty name)");
+                    message(view_id, json!({"event":"result","id":id,"value":false}));
+                    return Ok(());
+                }
+                let mut builder = Cookie::build((name, "")).removal();
+                if let Some(domain) = domain {
+                    builder = builder.domain(domain);
+                }
+                if let Some(path) = path {
+                    builder = builder.path(path);
+                }
+                let callback: Box<dyn FnOnce()> = Box::new(move || {
+                    message(view_id, json!({"event":"result","id":id,"value":true}));
+                });
+                engine
+                    .site_data_manager()
+                    .set_cookie_for_url(url, builder.build(), Some(callback));
+            }
+            Command::ClearCookies { id } => {
+                let callback: Box<dyn FnOnce()> = Box::new(move || {
+                    message(view_id, json!({"event":"result","id":id,"value":true}));
+                });
+                engine.site_data_manager().clear_cookies(Some(callback));
+            }
+            Command::ClearSessionCookies { id } => {
+                let callback: Box<dyn FnOnce()> = Box::new(move || {
+                    message(view_id, json!({"event":"result","id":id,"value":true}));
+                });
+                engine
+                    .site_data_manager()
+                    .clear_session_cookies(Some(callback));
             }
             Command::Screenshot { id } => {
                 view.take_screenshot(None, move |result| match result {

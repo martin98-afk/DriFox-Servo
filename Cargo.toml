@@ -1,6 +1,6 @@
 [package]
 name = "drifox-servo-host"
-version = "0.9.17"
+version = "0.9.18"
 edition = "2024"
 publish = false
 
@@ -11,6 +11,7 @@ media-gstreamer = ["servo/media-gstreamer"]
 # 上游将 Servo 所需的 TCP 连接器拆成独立 feature。
 hyper-util = { version = "0.1.21", features = ["client-legacy-http-connector"] }
 base64 = "0.22"
+cookie = "0.18"
 resvg = { version = "0.48", default-features = false, features = ["text", "system-fonts"] }
 dpi = "0.1"
 euclid = "0.22"
