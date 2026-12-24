@@ -117,6 +117,11 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.19
+
+- 修复 WebGL2 顶点属性类型校验漏掉矩阵类型（`FLOAT_MAT2/3/4` 及非方阵矩阵）：含 mat4 顶点属性（如 three.js InstancedMesh 的 `instanceMatrix`）的 draw 不再被判 INVALID_OPERATION，实例化网格恢复渲染。
+- 修复 `uniform1i`/`uniform1iv`/`uniform1uiv` 的 sampler 白名单漏掉阴影与整数 sampler（`SAMPLER_2D_SHADOW`、`SAMPLER_2D_ARRAY_SHADOW`、`SAMPLER_CUBE_SHADOW`、`*_SAMPLER_*`）：阴影贴图 sampler uniform 可正常设置，带阴影的内置材质恢复渲染。
+
 ## v0.9.18
 
 - 开放完整 cookie 接口：协议新增 `set_cookie`（支持整串 Set-Cookie 文本或 `name`、`value`、`domain`、`path`、`secure`、`http_only`、`same_site`、`max_age`、`expires`、`partitioned` 结构化字段）、`delete_cookie`、`clear_cookies`、`clear_session_cookies`；`get_cookies` 新增 `source`（`http`/`non_http`）并返回 `secure`、`http_only`、`same_site`、`expires`、`max_age`、`partitioned` 属性。
