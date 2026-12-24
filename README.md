@@ -117,6 +117,10 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v0.9.20
+- 支持 CSS 容器查询长度单位 `cqw`/`cqh`/`cqi`/`cqb`/`cqmin`/`cqmax`：stylo 开放 Servo 构建的解析，布局层按容器计算样式（border-box 扣 padding/border）或上次布局的内容盒尺寸解析容器尺寸，修复大量使用 `cqw` 的页面 HUD 定位/尺寸塌缩、Canvas 布局计算失真导致画面只渲染一部分的问题。
+- 沙箱 iframe 带 `allow-pointer-lock` 时可正常请求指针锁定：仅检查 `SANDBOXED_POINTER_LOCK` 标志并允许聚焦的嵌套浏览上下文，修复点击无反馈、无法攻击/转动视角的问题。
+- 修复克隆内联 SVG 时 `viewBox` 缓存丢失与无 viewBox 时 fallback 尺寸未按 DPR 折算导致的图标放大问题；克隆时改用带命名空间的属性读取，避免调试断言 panic。
 ## v0.9.19
 
 - 修复 WebGL2 顶点属性类型校验漏掉矩阵类型（`FLOAT_MAT2/3/4` 及非方阵矩阵）：含 mat4 顶点属性（如 three.js InstancedMesh 的 `instanceMatrix`）的 draw 不再被判 INVALID_OPERATION，实例化网格恢复渲染。
