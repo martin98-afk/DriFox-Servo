@@ -52,6 +52,10 @@ impl FrameBuffer {
         self.pixels.len()
     }
 
+    pub fn canvas_pixels(&mut self, len: usize) -> &mut [u8] {
+        &mut self.pixels[..len]
+    }
+
     pub fn publish_from_gl(
         &mut self,
         width: u32,

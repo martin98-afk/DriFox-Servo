@@ -28,6 +28,7 @@ use servo::{
 };
 use url::Url;
 
+mod canvas;
 mod controls;
 #[cfg(windows)]
 mod frame_buffer;
@@ -51,7 +52,10 @@ enum CompositionPhase {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Command {
-    CreateView,
+    CreateView {
+        #[serde(default)]
+        canvas: bool,
+    },
     CloseView,
     Load {
         url: Url,
@@ -948,6 +952,7 @@ fn cursor_shape(cursor: servo::Cursor) -> Value {
 
 #[derive(Default)]
 struct Page {
+    shared_canvas: bool,
     id: u32,
     document: RefCell<Option<Url>>,
     remote: bool,
@@ -1059,6 +1064,9 @@ impl WebViewDelegate for Page {
                 pending: Rc::downgrade(&self.popups),
             }))
             .build();
+        if self.shared_canvas {
+            view.hide();
+        }
         let mut popups = self.popups.borrow_mut();
         if popups.len() >= 16 {
             popups.remove(0);
@@ -1195,8 +1203,11 @@ impl WebViewDelegate for Page {
                     self.id,
                     json!({
                         "event":"ready",
-                        "iosurface":cfg!(target_os = "macos"),
-                        "shared_texture": if cfg!(target_os = "macos") {
+                        "canvas":self.shared_canvas,
+                        "iosurface":!self.shared_canvas && cfg!(target_os = "macos"),
+                        "shared_texture": if self.shared_canvas {
+                            ""
+                        } else if cfg!(target_os = "macos") {
                             "iosurface"
                         } else if cfg!(windows) {
                             "dxgi"
@@ -1451,6 +1462,10 @@ fn font_preferences() -> servo::Preferences {
 }
 
 struct HostView {
+    canvas: Option<Rc<canvas::Canvas>>,
+    viewport: PhysicalSize<u32>,
+    pending_damage: Option<DeviceIntRect>,
+    need_snapshot: bool,
     view: WebView,
     page: Rc<Page>,
     context: Rc<SoftwareRenderingContext>,
@@ -1528,6 +1543,7 @@ fn graphics_backend_retries_only_after_switching() {
 // 各页依然独占 GL 上下文和帧缓冲。最后一页关闭后的空闲复用期也沿用该设备。
 #[derive(Default)]
 struct HostGraphics {
+    canvases: Vec<Weak<canvas::Canvas>>,
     #[cfg(windows)]
     device: Option<servo::SoftwareRenderingDevice>,
 }
@@ -1592,8 +1608,17 @@ impl HostView {
         remote: bool,
         engine: &servo::Servo,
         graphics: &mut HostGraphics,
+        shared_canvas: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let context = Rc::new(graphics.create_context(remote)?);
+        let canvas = if shared_canvas && !remote && cfg!(target_os = "macos") {
+            graphics.acquire_canvas()
+        } else {
+            None
+        };
+        let context = match &canvas {
+            Some(canvas) => canvas.context.clone(),
+            None => Rc::new(graphics.create_context(remote)?),
+        };
         #[cfg(windows)]
         if remote {
             let gl = context.gleam_gl_api();
@@ -1606,12 +1631,17 @@ impl HostView {
             document: RefCell::new(Some(Url::parse("about:blank")?)),
             remote,
             id,
+            shared_canvas: canvas.is_some(),
             context: RefCell::new(Some(context.clone())),
             ..Page::default()
         });
         let user_content = Rc::new(servo::UserContentManager::new(engine));
         let view = Self::build_webview(engine, context.clone(), &page, &user_content, 1.0, None);
         Ok(Self {
+            canvas,
+            viewport: PhysicalSize::new(1, 1),
+            pending_damage: None,
+            need_snapshot: true,
             view,
             page,
             context,
@@ -1670,6 +1700,10 @@ impl HostView {
             initial_url,
         );
         let old_view = std::mem::replace(&mut self.view, new_view);
+        if let Some(canvas) = &self.canvas {
+            old_view.hide();
+            canvas.invalidate();
+        }
         drop(old_view);
         self.page.popups.borrow_mut().clear();
         self.view.set_page_zoom(self.zoom);
@@ -1697,7 +1731,7 @@ impl HostView {
         match command {
             Command::DevtoolsReply { .. }
             | Command::Close
-            | Command::CreateView
+            | Command::CreateView { .. }
             | Command::CloseView
             | Command::MemoryReport { .. }
             | Command::DebugStats { .. }
@@ -1705,14 +1739,20 @@ impl HostView {
             | Command::SetPrefs { .. } => {}
             Command::PauseFrames { paused } => {
                 self.frames_paused = paused;
+                if let Some(canvas) = &self.canvas {
+                    canvas.invalidate();
+                    self.pending_damage = None;
+                }
                 if paused {
                     // Hidden pages no longer need a full-size readback buffer, frame map, or
                     // software surface. Drop their CPU-side pixel storage immediately.
                     // 共享纹理仍可能由 Qt 使用，暂停期间也必须等到它的回执。
-                    self.awaiting_frame &= self.using_iosurface();
+                    self.awaiting_frame &= self.canvas.is_some() || self.using_iosurface();
                     self.readback = Vec::new();
                     self.frame_buffer = None;
-                    view.resize(PhysicalSize::new(1, 1));
+                    if self.canvas.is_none() {
+                        view.resize(PhysicalSize::new(1, 1));
+                    }
                 }
                 // 隐藏视图让 Servo 停掉动画、把定时器下限降到 1s、display list 跳过绘制。
                 // 与 frames_paused 是同一处状态切换，不另设标志：两者语义都是「本页不可见」。
@@ -1731,9 +1771,18 @@ impl HostView {
                 generation,
             } => {
                 self.frame_buffer = frame_buffer::FrameBuffer::open(&name, capacity, generation);
+                if self.canvas.is_some() && capacity > 0 {
+                    self.need_snapshot = true;
+                    self.pending_damage = Some(view.viewport_rect());
+                    page.dirty.set(true);
+                }
             }
             #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
             Command::SurfaceStream { service } => {
+                if self.canvas.is_some() {
+                    message(view_id, json!({"event":"surface_failed"}));
+                    return Ok(());
+                }
                 let previous = self.using_iosurface();
                 self.surface_stream = service.as_deref().and_then(connect_surface_stream);
                 if previous != self.using_iosurface() {
@@ -1931,6 +1980,7 @@ impl HostView {
                 if width == 0
                     || height == 0
                     || u64::from(width) * u64::from(height) > 32 * 1024 * 1024
+                    || (self.canvas.is_some() && (height > 4000 || width > 16000))
                     || !scale.is_finite()
                     || scale <= 0.0
                 {
@@ -1944,7 +1994,13 @@ impl HostView {
                 }
                 self.scale = scale;
                 view.set_hidpi_scale_factor(euclid::Scale::new(scale));
-                view.resize(PhysicalSize::new(width, height));
+                self.need_snapshot |= self.viewport != PhysicalSize::new(width, height);
+                self.viewport = PhysicalSize::new(width, height);
+                if let Some(canvas) = &self.canvas {
+                    canvas.invalidate();
+                } else {
+                    view.resize(self.viewport);
+                }
             }
             Command::ZoomPage { factor } => {
                 if factor.is_finite() && factor > 0.0 {
@@ -2672,7 +2728,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut closed_views_since_pressure = 0u8;
     let mut allocator_pressure_pending = false;
     if !shared {
-        views.insert(0, HostView::new(0, remote, &engine, &mut graphics)?);
+        views.insert(0, HostView::new(0, remote, &engine, &mut graphics, false)?);
     }
     loop {
         let event = if views
@@ -2749,6 +2805,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                             json!({
                                 "view_id": page.id,
                                 "remote": page.remote,
+                                "shared_canvas": page.shared_canvas,
+                                "canvas_size": [view.context.size().width, view.context.size().height],
+                                "viewport": [view.view.viewport_rect().min.x, view.view.viewport_rect().min.y, view.view.viewport_rect().width(), view.view.viewport_rect().height()],
                                 "paused": view.frames_paused,
                                 "awaiting_frame": view.awaiting_frame,
                                 "iosurface": view.using_iosurface(),
@@ -2804,10 +2863,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         ),
                     }
                 }
-                Command::CreateView if shared && view_id != 0 => {
+                Command::CreateView { canvas } if shared && view_id != 0 => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = views.entry(view_id)
                     {
-                        match HostView::new(view_id, remote, &engine, &mut graphics) {
+                        match HostView::new(view_id, remote, &engine, &mut graphics, canvas) {
                             Ok(view) => {
                                 entry.insert(view);
                             }
@@ -2818,7 +2877,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Command::CloseView if shared => {
-                    if views.remove(&view_id).is_some() {
+                    if let Some(removed) = views.remove(&view_id) {
+                        if let Some(canvas) = &removed.canvas {
+                            removed.view.hide();
+                            canvas.invalidate();
+                        }
                         closed_views_since_pressure += 1;
                         if closed_views_since_pressure >= 5 {
                             closed_views_since_pressure = 0;
@@ -2840,7 +2903,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             allocator_pressure_pending = false;
             release_allocator_pressure();
         }
-        for view in views.values_mut() {
+        graphics.paint_canvases(&mut views)?;
+        for view in views.values_mut().filter(|v| v.canvas.is_none()) {
             view.paint()?;
         }
         for view in views.values() {

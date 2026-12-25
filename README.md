@@ -7,9 +7,10 @@ DriFox 内部页面的 Servo 渲染进程。Qt 通过 stdin 发送逐行 JSON �
 ## 结构
 
 ```
-Cargo.toml           # crate 定义与依赖（servo =0.8.0）
+Cargo.toml           # crate 定义与依赖（../servo/components/servo）
 Cargo.lock
 src/main.rs          # 进程入口、命令表、事件循环
+src/canvas.rs        # macOS 聊天分区合成、脏区读回与回执
 src/controls.rs      # 表单控件状态
 src/location.rs      # 地址栏状态
 src/frame_buffer.rs  # Windows 共享内存帧缓冲
@@ -26,6 +27,15 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 - 启动参数：`--remote`（外部网页模式，启用代理/地理位置/通知）、`--transparent`、`--shared`（多视图）、`--prefs <文件>` / `--prefs-json <JSON>`（覆盖 Servo Preferences）、`--dump-prefs`（打印生效偏好后退出）。
 - 环境变量：`DRIFOX_SERVO_PROFILE`（存储目录）、`DRIFOX_SERVO_DEVTOOLS_PORT`（仅 `--remote`）、`DRIFOX_SERVO_PREFS`（JSON 字符串或文件路径，覆盖 Servo Preferences）。
 - 偏好覆盖：键为 `servo::Preferences` 字段名（snake_case），值按字段类型校验，未知字段直接报错；`--dump-prefs` 输出全部字段与当前默认值。协议命令 `get_prefs` / `set_prefs` 可在运行时读取/更新（线程池、`layout_threads`、JS 引擎等启动时读取的偏好需重启宿主才生效）。
+
+### macOS 本地聊天共享画布
+
+本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。与 Servo 和 DriFox 两仓的 `feat/shared-viewport-compositor` 分支配套。
+
+- 在 `--shared` 本地进程中发送 `{"view_id":1,"command":"create_view","canvas":true}`，以返回的 `ready.canvas` 为准。未申请、远程页、不支持的平台或画布创建失败时继续使用独立上下文。画布页不提供异步共享纹理，使用各自的帧映射。
+- 同一画布最多四页，按视图编号纵向排列未暂停页，宽取最大值、高取总和。每页上限为宽 16000、高 4000 物理像素，仍受引擎纹理和原有像素面积限制。长卡由客户端在文档中移动原分辨率绘制带。重新排布期间先等待引擎完成布局再分发。
+- 一次合成后按相交区域读回，按行翻转和比较，在共享映射内保留其余像素。映射更换或页面尺寸变化时交付完整快照。无映射时按原协议回退完整像素包。事件 `frame` 的行列范围为页内左闭右开区间，`read_pixels` 是本次发布对应的读回像素数。每页各自等待 `presented`，等待中合并脏区，收到旧代次或已暂停帧也要回执。
+- `pause_frames` 释放该页读回缓冲和映射，最后一页暂停时表面缩为 1×1。恢复先发送帧映射和尺寸再解除暂停。调试命令 `debug_stats` 的每页记录增加 `shared_canvas`、`canvas_size`、`viewport`。启用帧统计时同一次画布合成用时只计入首个发布的页面。
 
 ### macOS 纹理协商
 
