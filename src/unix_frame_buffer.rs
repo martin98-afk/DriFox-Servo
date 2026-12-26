@@ -6,7 +6,7 @@ use std::path::Path;
 pub struct FrameBuffer {
     pixels: memmap2::MmapMut,
     generation: u64,
-    published: bool,
+    pub(crate) published_size: Option<(u32, u32)>,
 }
 
 impl FrameBuffer {
@@ -32,16 +32,8 @@ impl FrameBuffer {
         Some(Self {
             pixels,
             generation,
-            published: false,
+            published_size: None,
         })
-    }
-
-    pub fn publish(&mut self, view: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
-        let Some(target) = self.pixels.get_mut(..pixels.len()) else {
-            return false;
-        };
-        super::publish_rows(view, width, height, self.generation, target, pixels);
-        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -54,32 +46,5 @@ impl FrameBuffer {
 
     pub fn canvas_pixels(&mut self, len: usize) -> &mut [u8] {
         &mut self.pixels[..len]
-    }
-
-    pub fn publish_from_gl(
-        &mut self,
-        width: u32,
-        height: u32,
-        pixels: &[u8],
-    ) -> super::FramePublish {
-        let Some(target) = self.pixels.get_mut(..pixels.len()) else {
-            return super::FramePublish::Unavailable;
-        };
-        let first_frame = !self.published;
-        let Ok(dirty_rect) =
-            super::changed_rect_from_gl(width, height, target, pixels, first_frame)
-        else {
-            return super::FramePublish::Unavailable;
-        };
-        self.published = true;
-        match dirty_rect {
-            Some((first_row, end_row, first_col, end_col)) => super::FramePublish::Published {
-                first_row,
-                end_row,
-                first_col,
-                end_col,
-            },
-            None => super::FramePublish::Unchanged,
-        }
     }
 }

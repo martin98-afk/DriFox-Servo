@@ -29,6 +29,12 @@ use servo::{
 use url::Url;
 
 mod canvas;
+mod frame_notice;
+mod frame_rows;
+mod idle_release;
+use frame_rows::FramePublish;
+#[cfg(test)]
+use frame_rows::changed_rect_from_gl;
 mod controls;
 #[cfg(windows)]
 mod frame_buffer;
@@ -37,9 +43,9 @@ mod frame_buffer;
 mod frame_buffer;
 #[cfg(target_os = "macos")]
 mod iosurface;
+mod location;
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
 mod shared_surface;
-mod location;
 
 /// Python 侧的输入法组词阶段（与 servo 0.8 的 CompositionState 协议保持一致）。
 #[derive(Deserialize, Clone, Copy)]
@@ -55,6 +61,18 @@ enum Command {
     CreateView {
         #[serde(default)]
         canvas: bool,
+        #[serde(default)]
+        compact_canvas: bool,
+        #[serde(default)]
+        paired_canvas: bool,
+        #[serde(default)]
+        dense_canvas: bool,
+        #[serde(default)]
+        quad_canvas: bool,
+        #[serde(default)]
+        native_rows: bool,
+        #[serde(default)]
+        frame_notice: bool,
     },
     CloseView,
     Load {
@@ -76,9 +94,14 @@ enum Command {
         height: u32,
         scale: f32,
     },
+    EvaluateBatch {
+        scripts: Vec<String>,
+    },
     Evaluate {
         script: String,
         id: u64,
+        #[serde(default)]
+        silent: bool,
     },
     GetCookies {
         url: Url,
@@ -159,6 +182,7 @@ enum Command {
         size: [i32; 2],
         available: [i32; 2],
         rect: [i32; 4],
+        refresh_hz: Option<f64>,
     },
     Inspector {
         enabled: bool,
@@ -262,6 +286,11 @@ enum Command {
         enabled: bool,
     },
     Presented,
+    CompositeBand {
+        offset: u32,
+        extent: u32,
+        token: u64,
+    },
     Close,
 }
 
@@ -415,18 +444,6 @@ fn redact_sensitive_console_text(text: &str) -> String {
     sanitized.chars().take(CONSOLE_TEXT_LIMIT).collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FramePublish {
-    Unavailable,
-    Unchanged,
-    Published {
-        first_row: usize,
-        end_row: usize,
-        first_col: usize,
-        end_col: usize,
-    },
-}
-
 #[derive(Clone, Copy, Default)]
 struct FrameSample {
     servo_paint_ns: u64,
@@ -504,19 +521,21 @@ fn unix_time_ns() -> u128 {
         .as_nanos()
 }
 
-#[cfg(target_os = "macos")]
-fn release_allocator_pressure() {
-    // macOS 可能继续驻留已经释放的大型 WebView 堆。页面销毁完成后批量请求 malloc zones 归还空闲页。
-    unsafe extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-    }
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-    }
-}
+static COMPACT_LINES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    // v1.0.0 对支持会话行的客户端默认启用，显式关闭时与引擎一同回退。
+    *SESSION_ROWS && std::env::var_os("DRIFOX_STAGE21").is_none_or(|value| value == "1")
+});
 
-#[cfg(not(target_os = "macos"))]
-fn release_allocator_pressure() {}
+static SESSION_ROWS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    [
+        "DRIFOX_STAGE17",
+        "DRIFOX_STAGE18",
+        "DRIFOX_STAGE19",
+        "DRIFOX_STAGE20",
+    ]
+    .iter()
+    .all(|key| std::env::var(key).as_deref() == Ok("1"))
+});
 
 fn init_output() -> io::Result<()> {
     // 引擎及 DevTools 的文本日志不能混入 Qt 的二进制帧协议。
@@ -549,7 +568,24 @@ fn init_output() -> io::Result<()> {
         .map_err(|_| io::Error::other("重复初始化输出"))
 }
 
+fn send_notice(packet: &[u8]) -> io::Result<()> {
+    OUTPUT
+        .get()
+        .expect("已初始化输出")
+        .lock()
+        .map_err(|_| io::Error::other("输出管道不可用"))?
+        .write_all(packet)
+}
+
 fn packet(view_id: u32, width: u32, height: u32, bytes: &[u8]) -> io::Result<()> {
+    // 聊天进度等短控制包直接在栈上拼成单次写入，避免分别唤醒五次 Qt 管道。
+    if view_id != 0 && width == 0 && height == 0 && bytes.len() <= 496 {
+        let mut frame = [0; 512];
+        frame[..4].copy_from_slice(&view_id.to_le_bytes());
+        frame[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frame[16..16 + bytes.len()].copy_from_slice(bytes);
+        return send_notice(&frame[..16 + bytes.len()]);
+    }
     let mut output = OUTPUT
         .get()
         .expect("已初始化输出")
@@ -601,132 +637,30 @@ fn packet_rows(view_id: u32, width: u32, height: u32, pixels: &[u8]) -> io::Resu
     output.flush()
 }
 
-// 保留完整的共享帧；Qt 可按变化的矩形更新，也可在切换视口时读取整幅。
-fn publish_rows(
-    view: u32,
-    width: u32,
-    height: u32,
-    generation: u64,
-    target: &mut [u8],
-    pixels: &[u8],
-) {
-    let stride = width as usize * 4;
-    let mut first = 0;
-    let mut end = height as usize;
-    while first < end
-        && target[first * stride..(first + 1) * stride]
-            == pixels[first * stride..(first + 1) * stride]
-    {
-        first += 1;
-    }
-    while end > first
-        && target[(end - 1) * stride..end * stride] == pixels[(end - 1) * stride..end * stride]
-    {
-        end -= 1;
-    }
-    let mut first_col = 0;
-    'find_first_col: while first_col < width as usize {
-        for row in first..end {
-            let offset = row * stride + first_col * 4;
-            if target[offset..offset + 4] != pixels[offset..offset + 4] {
-                break 'find_first_col;
-            }
-        }
-        first_col += 1;
-    }
-    let mut end_col = width as usize;
-    'find_end_col: while end_col > first_col {
-        for row in first..end {
-            let offset = row * stride + (end_col - 1) * 4;
-            if target[offset..offset + 4] != pixels[offset..offset + 4] {
-                break 'find_end_col;
-            }
-        }
-        end_col -= 1;
-    }
-    for row in first..end {
-        let start = row * stride + first_col * 4;
-        let finish = row * stride + end_col * 4;
-        target[start..finish].copy_from_slice(&pixels[start..finish]);
-    }
-    message(
-        view,
-        json!({"event":"frame","width":width,"height":height,"generation":generation,"first_row":first,"end_row":end,"first_col":first_col,"end_col":end_col}),
+#[test]
+fn gl_sparse_rows_preserve_exact_columns_and_padding() {
+    let mut target = [0; 64];
+    let mut pixels = [0; 64];
+    pixels[7] = 9;
+    pixels[52] = 7;
+    pixels[60] = 1;
+    assert_eq!(
+        changed_rect_from_gl(5, 3, &mut target, &pixels, false),
+        Ok(Some((0, 3, 1, 4)))
     );
-}
-
-// GL returns rows from bottom to top. Compare and publish a display-order dirty rectangle so
-// the readback buffer can be reused without a separate full-frame vertical flip.
-fn changed_rect_from_gl(
-    width: u32,
-    height: u32,
-    target: &mut [u8],
-    pixels: &[u8],
-    force_full: bool,
-) -> Result<Option<(usize, usize, usize, usize)>, ()> {
-    let stride = (width as usize).checked_mul(4).ok_or(())?;
-    let image_bytes = stride.checked_mul(height as usize).ok_or(())?;
-    if target.len() < image_bytes || pixels.len() < image_bytes {
-        return Err(());
-    }
-    let mut first_row = 0;
-    let mut end_row = height as usize;
-    while !force_full
-        && first_row < end_row
-        && target[first_row * stride..(first_row + 1) * stride]
-            == pixels
-                [(height as usize - first_row - 1) * stride..(height as usize - first_row) * stride]
-    {
-        first_row += 1;
-    }
-    while !force_full
-        && end_row > first_row
-        && target[(end_row - 1) * stride..end_row * stride]
-            == pixels
-                [(height as usize - end_row) * stride..(height as usize - end_row + 1) * stride]
-    {
-        end_row -= 1;
-    }
-    if first_row == end_row {
-        return Ok(None);
-    }
-    let (mut first_col, mut end_col) = (width as usize, 0);
-    if force_full {
-        first_col = 0;
-        end_col = width as usize;
-    } else {
-        for row in first_row..end_row {
-            let source_row = height as usize - row - 1;
-            let target_row = &target[row * stride..(row + 1) * stride];
-            let source_row = &pixels[source_row * stride..(source_row + 1) * stride];
-            let mut row_first_col = 0;
-            while row_first_col < width as usize
-                && target_row[row_first_col * 4..(row_first_col + 1) * 4]
-                    == source_row[row_first_col * 4..(row_first_col + 1) * 4]
-            {
-                row_first_col += 1;
-            }
-            let mut row_end_col = width as usize;
-            while row_end_col > row_first_col
-                && target_row[(row_end_col - 1) * 4..row_end_col * 4]
-                    == source_row[(row_end_col - 1) * 4..row_end_col * 4]
-            {
-                row_end_col -= 1;
-            }
-            first_col = first_col.min(row_first_col);
-            end_col = end_col.max(row_end_col);
-        }
-    }
-    if first_col == end_col {
-        return Ok(None);
-    }
-    for row in first_row..end_row {
-        let source_row = height as usize - row - 1;
-        target[row * stride + first_col * 4..row * stride + end_col * 4].copy_from_slice(
-            &pixels[source_row * stride + first_col * 4..source_row * stride + end_col * 4],
-        );
-    }
-    Ok(Some((first_row, end_row, first_col, end_col)))
+    assert_eq!((target[47], target[12], target[60]), (9, 7, 0));
+    assert_eq!(
+        changed_rect_from_gl(5, 3, &mut target, &pixels, false),
+        Ok(None)
+    );
+    assert_eq!(
+        changed_rect_from_gl(0, 3, &mut target, &pixels, true),
+        Ok(None)
+    );
+    assert_eq!(
+        changed_rect_from_gl(5, 3, &mut target, &pixels[..59], true),
+        Err(())
+    );
 }
 
 #[cfg(test)]
@@ -952,6 +886,9 @@ fn cursor_shape(cursor: servo::Cursor) -> Value {
 
 #[derive(Default)]
 struct Page {
+    paired_canvas: bool,
+    quad_canvas: bool,
+    script_group: u32,
     shared_canvas: bool,
     id: u32,
     document: RefCell<Option<Url>>,
@@ -1204,6 +1141,25 @@ impl WebViewDelegate for Page {
                     json!({
                         "event":"ready",
                         "canvas":self.shared_canvas,
+                        "composite_band":self.shared_canvas,
+                        "shared_script_thread":self.shared_canvas,
+                        "paired_canvas":self.paired_canvas,
+                        "quad_canvas":self.quad_canvas,
+                        "retained_scene":self.shared_canvas,
+                        "scene_replay":self.shared_canvas,
+                        "frame_budget":self.shared_canvas,
+                        "retained_handoff":self.shared_canvas,
+                        "retained_frontier":self.shared_canvas,
+                        "sparse_canvas":self.shared_canvas,
+                        "incremental_canvas":self.shared_canvas,
+                        "settled_canvas":self.shared_canvas,
+                        "stream_plan":self.shared_canvas && std::env::var("DRIFOX_STREAM_PLAN").as_deref() == Ok("1"),
+                        "live_tail":self.shared_canvas && std::env::var("DRIFOX_STAGE17").as_deref() == Ok("1"),
+                        "adaptive_rows":self.shared_canvas && std::env::var("DRIFOX_STAGE18").as_deref() == Ok("1"),
+                        "scene_rows":self.shared_canvas && std::env::var("DRIFOX_STAGE19").as_deref() == Ok("1"),
+                        "session_rows":self.shared_canvas && *SESSION_ROWS,
+                        "compact_lines":self.shared_canvas && *COMPACT_LINES,
+                        "script_batch":self.shared_canvas,
                         "iosurface":!self.shared_canvas && cfg!(target_os = "macos"),
                         "shared_texture": if self.shared_canvas {
                             ""
@@ -1319,9 +1275,7 @@ fn export_svg(svg: &str, background: [u8; 3]) -> Result<String, Box<dyn Error>> 
 fn system_proxy() -> Option<(String, String, String)> {
     use winapi::shared::minwindef::{DWORD, HKEY};
     use winapi::um::winnt::{KEY_READ, REG_DWORD, REG_SZ};
-    use winapi::um::winreg::{
-        HKEY_CURRENT_USER, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
+    use winapi::um::winreg::{HKEY_CURRENT_USER, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
 
     unsafe fn query_string(key: HKEY, name: &str) -> Option<String> {
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
@@ -1408,7 +1362,7 @@ fn system_proxy() -> Option<(String, String, String)> {
                 match scheme.trim().to_ascii_lowercase().as_str() {
                     "http" => http = normalize(addr),
                     "https" => https = normalize(addr),
-                    _ => {},
+                    _ => {}
                 }
             } else {
                 let url = normalize(part);
@@ -1462,9 +1416,13 @@ fn font_preferences() -> servo::Preferences {
 }
 
 struct HostView {
+    native_rows: bool,
+    frame_notice: bool,
     canvas: Option<Rc<canvas::Canvas>>,
     viewport: PhysicalSize<u32>,
     pending_damage: Option<DeviceIntRect>,
+    band_token: u64,
+    canvas_hz: f64,
     need_snapshot: bool,
     view: WebView,
     page: Rc<Page>,
@@ -1544,6 +1502,8 @@ fn graphics_backend_retries_only_after_switching() {
 #[derive(Default)]
 struct HostGraphics {
     canvases: Vec<Weak<canvas::Canvas>>,
+    canvas_scratch: canvas::Readback,
+    idle_release: idle_release::IdleRelease,
     #[cfg(windows)]
     device: Option<servo::SoftwareRenderingDevice>,
 }
@@ -1572,7 +1532,9 @@ impl HostGraphics {
                 let accelerated = (remote || setting == Ok("accelerated")) && setting != Ok("warp");
                 if accelerated {
                     SoftwareRenderingContext::new_accelerated(size).or_else(|err| {
-                        eprintln!("Servo: accelerated surface failed ({err:?}), retrying default adapter");
+                        eprintln!(
+                            "Servo: accelerated surface failed ({err:?}), retrying default adapter"
+                        );
                         SoftwareRenderingContext::new(size)
                     })
                 } else {
@@ -1609,9 +1571,25 @@ impl HostView {
         engine: &servo::Servo,
         graphics: &mut HostGraphics,
         shared_canvas: bool,
+        compact_canvas: bool,
+        paired_canvas: bool,
+        dense_canvas: bool,
+        quad_canvas: bool,
+        native_rows: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let canvas = if shared_canvas && !remote && cfg!(target_os = "macos") {
-            graphics.acquire_canvas()
+        let canvas = if shared_canvas
+            && !remote
+            && cfg!(any(target_os = "macos", windows, target_os = "linux"))
+        {
+            graphics.acquire_canvas(
+                compact_canvas,
+                if compact_canvas {
+                    dense_canvas
+                } else {
+                    paired_canvas
+                },
+                compact_canvas && dense_canvas && quad_canvas,
+            )
         } else {
             None
         };
@@ -1622,7 +1600,11 @@ impl HostView {
         #[cfg(windows)]
         if remote {
             let gl = context.gleam_gl_api();
-            eprintln!("Servo graphics: {} / {}", gl.get_string(gleam::gl::RENDERER), gl.get_string(gleam::gl::VERSION));
+            eprintln!(
+                "Servo graphics: {} / {}",
+                gl.get_string(gleam::gl::RENDERER),
+                gl.get_string(gleam::gl::VERSION)
+            );
         }
         let mut location = location::Location::default();
         location.view = id;
@@ -1631,6 +1613,9 @@ impl HostView {
             document: RefCell::new(Some(Url::parse("about:blank")?)),
             remote,
             id,
+            paired_canvas: !compact_canvas && canvas.as_ref().is_some_and(|c| c.lane.is_some()),
+            quad_canvas: canvas.as_ref().is_some_and(|c| c.quad),
+            script_group: canvas.as_ref().and_then(|c| c.lane).unwrap_or(0) % 2,
             shared_canvas: canvas.is_some(),
             context: RefCell::new(Some(context.clone())),
             ..Page::default()
@@ -1638,9 +1623,13 @@ impl HostView {
         let user_content = Rc::new(servo::UserContentManager::new(engine));
         let view = Self::build_webview(engine, context.clone(), &page, &user_content, 1.0, None);
         Ok(Self {
+            native_rows: native_rows && cfg!(target_os = "macos"),
+            frame_notice: false,
             canvas,
             viewport: PhysicalSize::new(1, 1),
             pending_damage: None,
+            band_token: 0,
+            canvas_hz: 0.0,
             need_snapshot: true,
             view,
             page,
@@ -1679,6 +1668,9 @@ impl HostView {
             .delegate(page.clone())
             .user_content_manager(user_content.clone())
             .hidpi_scale_factor(euclid::Scale::new(scale));
+        if page.shared_canvas {
+            builder = builder.local_script_group(page.script_group);
+        }
         if let Some(url) = initial_url {
             builder = builder.url(url);
         }
@@ -1700,6 +1692,7 @@ impl HostView {
             initial_url,
         );
         let old_view = std::mem::replace(&mut self.view, new_view);
+        self.band_token = 0;
         if let Some(canvas) = &self.canvas {
             old_view.hide();
             canvas.invalidate();
@@ -1759,10 +1752,13 @@ impl HostView {
                 // 两个分支都置脏：set_hidden 只提交 display list，不碰本宿主的 page.dirty，
                 // 恢复时靠这一位触发回读，否则隐藏期间的内容变化不会上屏。
                 page.dirty.set(true);
-                if paused {
-                    view.hide();
-                } else {
-                    view.show();
+                // 共享画布在分区提交时统一显隐，避免先后生成两份根显示列表。
+                if self.canvas.is_none() {
+                    if paused {
+                        view.hide();
+                    } else {
+                        view.show();
+                    }
                 }
             }
             Command::FrameBuffer {
@@ -1802,6 +1798,25 @@ impl HostView {
             #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
             Command::SurfaceProbe { enabled } => self.surface_probe = enabled,
             Command::Presented => self.awaiting_frame = false,
+            Command::CompositeBand {
+                offset,
+                extent,
+                token,
+            } => {
+                let Some(canvas) = &self.canvas else {
+                    return Ok(());
+                };
+                if !view.set_shared_band(offset, extent) {
+                    message(view_id, json!({"event":"band_rejected","token":token}));
+                    return Ok(());
+                }
+                // 在合成器确认新变换前，不给旧像素附上新序号。同色区域也要回执。
+                self.band_token = token;
+                self.need_snapshot = true;
+                self.pending_damage = Some(view.viewport_rect());
+                canvas.wait_for_band();
+                page.dirty.set(true);
+            }
             Command::Load { url, zoom } => {
                 let allowed = if page.remote {
                     matches!(url.scheme(), "http" | "https")
@@ -1874,7 +1889,19 @@ impl HostView {
                 size,
                 available,
                 rect,
+                refresh_hz,
             } => {
+                if let Some(hz) = refresh_hz {
+                    if page.remote {
+                        view.set_refresh_rate(hz);
+                    } else if self.canvas.is_some() {
+                        self.canvas_hz = if (23.0..=360.0).contains(&hz) {
+                            hz
+                        } else {
+                            0.0
+                        };
+                    }
+                }
                 page.screen.set(Some(servo::ScreenGeometry {
                     size: servo::DeviceIntSize::new(size[0], size[1]),
                     available_size: servo::DeviceIntSize::new(available[0], available[1]),
@@ -1980,7 +2007,10 @@ impl HostView {
                 if width == 0
                     || height == 0
                     || u64::from(width) * u64::from(height) > 32 * 1024 * 1024
-                    || (self.canvas.is_some() && (height > 4000 || width > 16000))
+                    || self
+                        .canvas
+                        .as_ref()
+                        .is_some_and(|c| !c.accepts(PhysicalSize::new(width, height)))
                     || !scale.is_finite()
                     || scale <= 0.0
                 {
@@ -2013,7 +2043,13 @@ impl HostView {
                 self.focused = focused;
                 view.set_focused(focused);
             }
-            Command::Evaluate { script, id } => {
+            Command::EvaluateBatch { scripts } => view.run_javascript_batch(scripts),
+            Command::Evaluate {
+                script,
+                silent: true,
+                ..
+            } => view.run_javascript_batch(vec![script]),
+            Command::Evaluate { script, id, .. } => {
                 view.evaluate_javascript(script, move |result| {
                     message(
                         view_id,
@@ -2033,14 +2069,12 @@ impl HostView {
                 };
                 // 异步版本：同步接口在渲染线程上阻塞等回复，会卡住当前帧。
                 // CookieSource::HTTP 不过滤 HttpOnly，登录态 cookie 需要它。
-                engine.site_data_manager().cookies_for_url_async(
-                    url,
-                    source,
-                    move |cookies| {
+                engine
+                    .site_data_manager()
+                    .cookies_for_url_async(url, source, move |cookies| {
                         let list: Vec<Value> = cookies.iter().map(cookie_json).collect();
                         message(view_id, json!({"event":"result","id":id,"value":list}));
-                    },
-                );
+                    });
             }
             Command::SetCookie {
                 url,
@@ -2595,6 +2629,8 @@ fn build_preferences(
     // 现代网页常用的 DOM 能力（script 侧已实现）。
     preferences.dom_serviceworker_enabled = remote;
     preferences.dom_adoptedstylesheet_enabled = remote;
+    // Element.animate() 未暴露时调用会抛 TypeError 中断整段脚本（如 3D 场景卡在加载遮罩）。
+    preferences.dom_web_animations_enabled = remote;
     preferences.mathml_core_enabled = remote;
     preferences.viewport_meta_enabled = remote;
     preferences.network_http_disk_cache_enabled = remote;
@@ -2728,21 +2764,82 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut closed_views_since_pressure = 0u8;
     let mut allocator_pressure_pending = false;
     if !shared {
-        views.insert(0, HostView::new(0, remote, &engine, &mut graphics, false)?);
+        views.insert(
+            0,
+            HostView::new(
+                0,
+                remote,
+                &engine,
+                &mut graphics,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )?,
+        );
     }
+    let mut queued = None;
+    let mut batched = 0;
+    let direct_ack = shared && std::env::var("DRIFOX_STAGE17").as_deref() == Ok("1");
+    let mut ack_count = 0u64;
+    let mut animation_deadline = None;
     loop {
-        let event = if views
+        let event = if let Some(event) = queued.take() {
+            event
+        } else if views
             .values()
             .any(|v| !v.frames_paused && v.view.animating())
         {
-            match rx.recv_timeout(Duration::from_millis(16)) {
+            // 纯回执不会重启动画的等候窗口。连续收到回执也必须准时交回事件循环。
+            let period = Duration::from_millis(16);
+            let timeout = if direct_ack {
+                let due = animation_deadline.get_or_insert_with(|| Instant::now() + period);
+                due.saturating_duration_since(Instant::now())
+            } else {
+                period
+            };
+            match rx.recv_timeout(timeout) {
                 Ok(ev) => ev,
                 Err(mpsc::RecvTimeoutError::Timeout) => Event::Wake,
+                Err(_) => break,
+            }
+        } else if graphics.idle_release.pending {
+            // 来自任何页面的输入或唤醒都优先。只有连续空闲时才归还一次，不设周期定时器。
+            match rx.recv_timeout(idle_release::QUIET) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    graphics.idle_release.flush();
+                    continue;
+                }
                 Err(_) => break,
             }
         } else {
             rx.recv()?
         };
+        // Qt 已完成拷贝时，仅解除该分区的背压。积压损伤、重排和脚本唤醒仍走原顺序。
+        if direct_ack
+            && let Event::Command(Request {
+                view_id,
+                command: Command::Presented,
+            }) = &event
+            && let Some(view) = views.get_mut(view_id)
+            && view.awaiting_frame
+            && view.pending_damage.is_none()
+            && !view.page.dirty.get()
+            && view
+                .canvas
+                .as_ref()
+                .is_some_and(|canvas| canvas.can_release_frame())
+            && animation_deadline.is_none_or(|due| Instant::now() < due)
+        {
+            view.awaiting_frame = false;
+            ack_count += 1;
+            continue;
+        }
+        animation_deadline = None;
+        let layout_command = canvas::can_batch(&event, &views);
         match event {
             Event::Wake => waker.queued.store(false, Ordering::Release),
             Event::Command(Request { view_id, command }) => match command {
@@ -2806,7 +2903,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 "view_id": page.id,
                                 "remote": page.remote,
                                 "shared_canvas": page.shared_canvas,
+                                "retained_scene": view.view.retained_scene_stats(),
+                                "script_frames": view.view.shared_frame_stats(),
+                                "engine_byte_reuse": view.view.shared_byte_stats(),
+                                "canvas_capacity": view.canvas.as_ref().map_or(0, |canvas| canvas.capacity()),
+                                "canvas_admission_limit": view.canvas.as_ref().map_or(0, |canvas| canvas.admission_limit()),
+                                "surface_owner": views.values().find(|peer| Rc::ptr_eq(&peer.context, &view.context)).map(|peer| peer.page.id),
                                 "canvas_size": [view.context.size().width, view.context.size().height],
+                                "verified_native_reads": view.canvas.as_ref().map(|canvas| canvas.verified_rows.get()),
                                 "viewport": [view.view.viewport_rect().min.x, view.view.viewport_rect().min.y, view.view.viewport_rect().width(), view.view.viewport_rect().height()],
                                 "paused": view.frames_paused,
                                 "awaiting_frame": view.awaiting_frame,
@@ -2837,14 +2941,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                             "id": id,
                             "value": {
                                 "pid": std::process::id(),
+                                "gpu_stats": canvas::gpu_stats(),
+                                "canvas_scratch_bytes": graphics.canvas_scratch.bytes(),
+                                "direct_acks": ack_count,
+                                "allocator_idle": [graphics.idle_release.requests, graphics.idle_release.batches, graphics.idle_release.released],
+                                "surface_count": graphics.surface_count(),
+                                "canvas_count": graphics.canvases.iter().filter(|c| c.strong_count() > 0).count(),
                                 "views": view_stats,
                             },
                         }),
                     );
                 }
                 Command::GetPrefs { id } => {
-                    let value =
-                        serde_json::to_value(&*servo::prefs::get()).unwrap_or(Value::Null);
+                    let value = serde_json::to_value(&*servo::prefs::get()).unwrap_or(Value::Null);
                     message(view_id, json!({"event":"result","id":id,"value":value}));
                 }
                 Command::SetPrefs { id, prefs } => {
@@ -2863,11 +2972,32 @@ fn run() -> Result<(), Box<dyn Error>> {
                         ),
                     }
                 }
-                Command::CreateView { canvas } if shared && view_id != 0 => {
+                Command::CreateView {
+                    canvas,
+                    compact_canvas,
+                    paired_canvas,
+                    dense_canvas,
+                    quad_canvas,
+                    native_rows,
+                    frame_notice,
+                } if shared && view_id != 0 => {
                     if let std::collections::btree_map::Entry::Vacant(entry) = views.entry(view_id)
                     {
-                        match HostView::new(view_id, remote, &engine, &mut graphics, canvas) {
-                            Ok(view) => {
+                        match HostView::new(
+                            view_id,
+                            remote,
+                            &engine,
+                            &mut graphics,
+                            canvas,
+                            compact_canvas,
+                            paired_canvas,
+                            dense_canvas,
+                            quad_canvas,
+                            native_rows,
+                        ) {
+                            Ok(mut view) => {
+                                view.frame_notice =
+                                    frame_notice && !remote && view.canvas.is_some();
                                 entry.insert(view);
                             }
                             Err(error) => {
@@ -2880,7 +3010,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     if let Some(removed) = views.remove(&view_id) {
                         if let Some(canvas) = &removed.canvas {
                             removed.view.hide();
-                            canvas.invalidate();
+                            canvas.member_closed();
                         }
                         closed_views_since_pressure += 1;
                         if closed_views_since_pressure >= 5 {
@@ -2898,16 +3028,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             },
         }
+        // 映射、尺寸与暂停通常成组抵达。只合并已到达的布局命令，
+        // 不跨越输入、脚本、唤醒或回执，也不为了凑批延迟当前帧。
+        if layout_command && batched < 15 {
+            queued = rx.try_recv().ok();
+            if queued
+                .as_ref()
+                .is_some_and(|next| canvas::can_batch(next, &views))
+            {
+                batched += 1;
+                continue;
+            }
+        }
+        batched = 0;
         engine.spin_event_loop();
         if allocator_pressure_pending {
             allocator_pressure_pending = false;
-            release_allocator_pressure();
+            graphics.idle_release.request(shared && *SESSION_ROWS);
         }
         graphics.paint_canvases(&mut views)?;
         for view in views.values_mut().filter(|v| v.canvas.is_none()) {
             view.paint()?;
         }
-        for view in views.values() {
+        for view in views.values().filter(|v| v.page.inspecting.get()) {
             if let Some(events) = view.page.take_console_events() {
                 message(view.page.id, events);
             }
@@ -2924,9 +3067,11 @@ fn pref_overrides_apply_and_reject_unknown_keys() {
     overrides.insert("dom_fontface_enabled".into(), json!(true));
     let applied = apply_pref_overrides(&mut preferences, &overrides).unwrap();
     assert_eq!(applied.len(), 2);
-    assert!(applied
-        .iter()
-        .any(|key| key == "thread_pool_webrender_workers_max"));
+    assert!(
+        applied
+            .iter()
+            .any(|key| key == "thread_pool_webrender_workers_max")
+    );
     assert_eq!(preferences.thread_pool_webrender_workers_max, 1);
     assert!(preferences.dom_fontface_enabled);
 

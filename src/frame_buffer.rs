@@ -9,7 +9,7 @@ pub struct FrameBuffer {
     handle: HANDLE,
     capacity: usize,
     generation: u64,
-    published: bool,
+    pub(crate) published_size: Option<(u32, u32)>,
 }
 
 impl FrameBuffer {
@@ -43,18 +43,8 @@ impl FrameBuffer {
             handle,
             capacity,
             generation,
-            published: false,
+            published_size: None,
         })
-    }
-
-    pub fn publish(&mut self, view_id: u32, width: u32, height: u32, pixels: &[u8]) -> bool {
-        if pixels.len() > self.capacity {
-            return false;
-        }
-        // 宿主循环收到上一帧 presented 之后才写，此映射与 read_to_image 的源缓冲区独立。
-        let target = unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), pixels.len()) };
-        super::publish_rows(view_id, width, height, self.generation, target, pixels);
-        true
     }
 
     pub fn generation(&self) -> u64 {
@@ -65,32 +55,10 @@ impl FrameBuffer {
         self.capacity
     }
 
-    pub fn publish_from_gl(
-        &mut self,
-        width: u32,
-        height: u32,
-        pixels: &[u8],
-    ) -> super::FramePublish {
-        if pixels.len() > self.capacity {
-            return super::FramePublish::Unavailable;
-        }
-        let target = unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), pixels.len()) };
-        let first_frame = !self.published;
-        let Ok(dirty_rect) =
-            super::changed_rect_from_gl(width, height, target, pixels, first_frame)
-        else {
-            return super::FramePublish::Unavailable;
-        };
-        self.published = true;
-        match dirty_rect {
-            Some((first_row, end_row, first_col, end_col)) => super::FramePublish::Published {
-                first_row,
-                end_row,
-                first_col,
-                end_col,
-            },
-            None => super::FramePublish::Unchanged,
-        }
+    pub fn canvas_pixels(&mut self, len: usize) -> &mut [u8] {
+        assert!(len <= self.capacity);
+        // 映射在借用期间不会关闭，收到上一帧的回执后才允许覆盖。
+        unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), len) }
     }
 }
 

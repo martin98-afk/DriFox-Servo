@@ -1,6 +1,6 @@
 [package]
 name = "drifox-servo-host"
-version = "0.9.20"
+version = "1.0.0"
 edition = "2024"
 publish = false
 
@@ -63,6 +63,11 @@ debug = 0
 # 吃掉 28 GiB 以上提交内存并分配失败；降为 1 后内存可控。
 [profile.dev.package.stylo]
 codegen-units = 1
+opt-level = 2
+
+# 与调试版 WebRender 保持一致，保留断言，降低跨卡片重排成本。
+[profile.dev.package.servo-layout]
+opt-level = 2
 
 [profile.dev.package.servo-script-bindings]
 codegen-units = 1
@@ -71,3 +76,10 @@ incremental = false
 [profile.dev.package.servo-script]
 codegen-units = 1
 incremental = false
+
+# 调试时频繁解码显示列表，优化 WebRender 及其序列化代码，保留调试断言。
+[profile.dev.package.webrender_api]
+opt-level = 2
+
+[profile.dev.package.webrender]
+opt-level = 2
