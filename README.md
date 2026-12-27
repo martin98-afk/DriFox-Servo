@@ -33,11 +33,11 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 - 环境变量：`DRIFOX_SERVO_PROFILE`（存储目录）、`DRIFOX_SERVO_DEVTOOLS_PORT`（仅 `--remote`）、`DRIFOX_SERVO_PREFS`（JSON 字符串或文件路径，覆盖 Servo Preferences）。
 - 偏好覆盖：键为 `servo::Preferences` 字段名（snake_case），值按字段类型校验，未知字段直接报错；`--dump-prefs` 输出全部字段与当前默认值。协议命令 `get_prefs` / `set_prefs` 可在运行时读取/更新（线程池、`layout_threads`、JS 引擎等启动时读取的偏好需重启宿主才生效）。
 
-开发构建单独为 `webrender_api`、`webrender`、`stylo` 和 `servo-layout` 设置 `opt-level = 2`，保留调试断言。后两项从第十二阶段起启用，首次编译这些依赖会更慢。发行构建配置不变。
+开发构建单独为 `webrender_api`、`webrender`、`stylo` 和 `servo-layout` 设置 `opt-level = 2`，保留调试断言。后两项从第十二阶段起启用，首次编译这些依赖会更慢。发行构建的图形依赖优化见 [v1.0.1](#v101)。
 
 ### 桌面端本地聊天共享画布
 
-本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。配套提交和外部路径启动配置见 [v1.0.0](#v100)。
+本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.1](#v101)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
 
 - 在 `--shared` 本地进程中发送 `{"view_id":1,"command":"create_view","canvas":true}`，以返回的 `ready.canvas` 为准。未申请、远程页、不支持的平台或画布创建失败时继续使用独立上下文。画布页不提供异步共享纹理，使用各自的帧映射。
 - v1.0.0 对启用会话行的共享画布默认开放第二十一阶段，收到 `ready.compact_lines` 时启用只读原图交接。历史行预压缩仍需客户端显式设置 `DRIFOX_HISTORY_PRECOMPRESS=1`，首程尾延迟有回退风险。额外编译优化的 `target/stage21-tuned/drifox-servo-host` 仅用于对照。
@@ -166,7 +166,14 @@ python3 scripts/package_gstreamer.py
 DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
-主仓 `app/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+主仓 `plugins/qt_frontend/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v1.0.1
+
+- [配套 Servo 引擎和验证说明](https://github.com/martin98-afk/servo/blob/6f9a3fc8db5ee1e87d429901f277d675fdc87f11/docs/components/svg-images.md) 对应提交 `6f9a3fc8db5ee1e87d429901f277d675fdc87f11`。本地复现请将该提交签出到同级目录 `../servo`，发行构建保留 GStreamer。
+- 本地交互组件可申请 WebGL2 上下文，启用容器查询、宽高比、可变字体、书写模式和文字填充色。沿用 v1.0.0 的共享画布协商和回退设置。
+- 修复 SVG 单轴变换、几何边界、`paint-order` 与混合动画，补齐 CSS 多边形和路径裁剪、命中测试及 `:has()` 的属性变化更新。改善网页资源加载、沙箱本地 Blob、WebGL 缓冲和多视图关闭行为。
+- 发行配置沿用高分屏实测的优化参数。`servo-net`、`resvg`、`usvg`、`tiny-skia` 及滤镜相关依赖使用 `opt-level = 3`，其他包保留体积优化。复杂动态 SVG 的绘制速度仍受路径数量、滤镜和分辨率影响。
 
 ## v1.0.0
 
@@ -277,3 +284,9 @@ cargo +stable check --tests --target x86_64-unknown-linux-gnu
 ## 同步
 
 主仓 `native/servo-host` 改动后，把 `Cargo.toml`、`Cargo.lock`、`src/`、`vendor/` 同步到本仓库，提交后 CI 重新出三平台产物。
+
+## 本地消息与远程页面的可视化能力
+
+本地消息中的交互组件可按需申请 WebGL2 上下文。宿主同时开启宽高比、容器查询、可变字体、书写模式和 WebKit 文字填充色。组件应检查上下文是否创建成功，失败时保留读数或二维视图。消息沙箱与资源访问策略维持原设置。
+
+WebGPU、Web Animations 脚本接口及背景模糊仍按远程模式启用。本地动画可使用 CSS 关键帧、声明式 SVG 或 widget 内的 requestAnimationFrame。更换可执行文件后，新建的宿主进程加载新版本，既有进程保持原版本。DriFox 主仓的 `tests/widgets/test_visualization_skill.py` 从内置技能提取示例，经消息控件验证窄列排版和控件反馈。

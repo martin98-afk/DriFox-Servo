@@ -1,6 +1,6 @@
 [package]
 name = "drifox-servo-host"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 publish = false
 
@@ -55,6 +55,19 @@ codegen-units = 1
 opt-level = "s"
 debug-assertions = false
 strip = true
+
+# 与高分屏实测配置保持一致，单独优化 SVG 解析、栅格化及滤镜路径。
+[profile.release.package]
+servo-net = { opt-level = 3 }
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+filtra = { opt-level = 3 }
+filtra_core = { opt-level = 3 }
+filtra_kernels = { opt-level = 3 }
+filtra_types = { opt-level = 3 }
+fearless_simd = { opt-level = 3 }
 
 [profile.dev]
 debug = 0

@@ -2603,9 +2603,8 @@ fn build_preferences(
     let mut preferences = font_preferences();
     #[cfg(not(windows))]
     let mut preferences = servo::Preferences::default();
-    // 聊天卡片使用 2D canvas/SVG。WebGL2/WebGPU 仅在远程网页宿主中打开，
-    // 避免本地消息页面无条件进入额外的图形能力路径。
-    preferences.dom_webgl2_enabled = remote;
+    // 本地可视化在现有脚本沙箱内按需创建 WebGL2 上下文。WebGPU 和设备权限仍限远程页。
+    preferences.dom_webgl2_enabled = true;
     preferences.dom_pointer_lock_enabled = remote;
     preferences.dom_intersection_observer_enabled = remote;
     preferences.dom_offscreen_canvas_enabled = remote;
@@ -2618,12 +2617,12 @@ fn build_preferences(
     preferences.dom_geolocation_enabled = remote;
     preferences.dom_notification_enabled = remote;
     // 现代网页常用的 CSS 能力（映射到 stylo prefs）。
-    preferences.layout_css_aspect_ratio_enabled = remote;
+    preferences.layout_css_aspect_ratio_enabled = true;
     preferences.layout_css_columns_enabled = remote;
-    preferences.layout_css_container_queries_enabled = remote;
-    preferences.layout_css_font_variations_enabled = remote;
-    preferences.layout_css_webkit_text_fill_color_enabled = remote;
-    preferences.layout_css_writing_mode_enabled = remote;
+    preferences.layout_css_container_queries_enabled = true;
+    preferences.layout_css_font_variations_enabled = true;
+    preferences.layout_css_webkit_text_fill_color_enabled = true;
+    preferences.layout_css_writing_mode_enabled = true;
     preferences.layout_css_anchor_positioning_enabled = remote;
     preferences.layout_css_ellipse_corners_enabled = remote;
     // 现代网页常用的 DOM 能力（script 侧已实现）。
