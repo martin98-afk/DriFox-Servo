@@ -164,7 +164,7 @@ def _compact_windows(dlls: list[Path]) -> None:
     if not llvm:
         bundled = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "LLVM/bin/llvm-strip.exe"
         if not bundled.is_file():
-            print("未找到 llvm-strip，保留 GStreamer 调试信息")
+            print("llvm-strip not found, keeping GStreamer debug information")
             return
         llvm = str(bundled)
     saved = 0
@@ -181,7 +181,7 @@ def _compact_windows(dlls: list[Path]) -> None:
             if difference > 0:
                 output.replace(dll)
                 saved += difference
-    print(f"GStreamer 符号清理节省 {saved / 2**20:.2f} MiB")
+    print(f"GStreamer symbol stripping saved {saved / 2**20:.2f} MiB")
 
 
 def main() -> int:
@@ -215,7 +215,7 @@ def main() -> int:
         print("Missing GStreamer files:\n" + "\n".join(missing), file=sys.stderr)
         return 1
     _compact_windows([OUT / name for name in dlls] + [OUT / f"{name}.dll" for name in plugins])
-    print(f"Copied {len(dlls)} DLLs and {len(plugins)} plugins to {OUT}")
+    print(f"Copied {len(dlls)} DLLs and {len(plugins)} plugins")
     return 0
 
 

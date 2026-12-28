@@ -140,7 +140,7 @@ python3 scripts/package_gstreamer.py
 
 v1.0.2 延续 v1.0.1 的发行配置。宿主与引擎保留 `opt-level = "s"`，网络、SVG 和滤镜相关依赖保留 `opt-level = 3`，启用完整 LTO、单编译单元和符号清理。
 
-- Windows 构建后运行 `python scripts/package_gstreamer.py`。脚本从 PATH 或 Program Files 下的 LLVM 目录查找 `llvm-strip`，只对发行副本中带 DWARF 段的未签名 x64 DLL 清理符号。替换前核对入口、映像基址、数据目录和运行段，无法找到工具时保留原库。
+- Windows 构建后运行 `python scripts/package_gstreamer.py`。脚本从 PATH 或 Program Files 下的 LLVM 目录查找 `llvm-strip`，只对发行副本中带 DWARF 段的未签名 x64 DLL 清理符号。替换前核对入口、映像基址、数据目录和运行段，无法找到工具时保留原库。Windows 打包进度采用 ASCII 输出，兼容使用 CP1252 的构建环境。
 - macOS 本地打包在提取 arm64 架构、修正加载路径后执行 `strip -x`，再对每个库签名。CI 只上传 macOS 宿主可执行文件，应用随附的媒体库由 DriFox 另行收集。
 - Linux 原生 x86_64 GNU 发行构建在检测到 [glibc 2.36 及以上](https://sourceware.org/pipermail/glibc-cvs/2022q2/078146.html) 时启用 [紧凑相对重定位](https://sourceware.org/binutils/docs/ld.html)。交叉编译、旧版 glibc 和无法确认版本的环境保留原链接行为。可用 `readelf -d target/release/drifox-servo-host` 检查 RELR 条目。
 

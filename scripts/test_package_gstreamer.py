@@ -1,5 +1,6 @@
 """在任意平台验证媒体运行库的打包、签名和符号清理。"""
 
+import io
 import struct
 import tempfile
 import unittest
@@ -99,6 +100,17 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.dll = self.root / "media.dll"
         self.enterContext(patch.object(gst, "OUT", self.root))
         self.enterContext(patch.object(gst.shutil, "which", return_value="llvm-strip"))
+
+    def test_windows_console_logging(self):
+        # Windows runner 的输出管道使用 cp1252，两条日志都必须可编码。
+        with (
+            io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as stream,
+            patch("sys.stdout", stream),
+            patch.dict(gst.os.environ, {"ProgramFiles": str(self.root)}),
+            patch.object(gst.shutil, "which", side_effect=["llvm-strip", None]),
+        ):
+            gst._compact_windows([])
+            gst._compact_windows([])
 
     def test_strip_unsigned_dll_once(self):
         self.dll.write_bytes(_dll())
