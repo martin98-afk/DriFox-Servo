@@ -6,8 +6,11 @@
 import ast
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,9 +42,7 @@ def _load_gstreamer_lists() -> tuple[list[str], list[str]]:
 def _dependencies(binary: Path) -> list[str]:
     output = subprocess.check_output(["otool", "-arch", "arm64", "-L", binary], text=True)
     libraries = [
-        line.strip().split(" (compatibility version", 1)[0]
-        for line in output.splitlines()
-        if line.startswith("\t")
+        line.strip().split(" (compatibility version", 1)[0] for line in output.splitlines() if line.startswith("\t")
     ]
     # dylib 第一项是自身的 LC_ID_DYLIB。插件也可能是没有此项的 Mach-O bundle。
     if binary.suffix == ".dylib":
@@ -96,15 +97,91 @@ def package_macos(binary: Path, lib: Path) -> None:
                 changes.extend(["-change", dependency, prefix + resolved.name])
         if changes:
             subprocess.run(["install_name_tool", *changes, target], check=True)
+        if target != binary:
+            subprocess.run(["strip", "-x", target], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", target], check=True)
 
     if not (destination / "libgstplay-1.0.0.dylib").is_file():
         raise RuntimeError("宿主缺少 libgstplay-1.0.0.dylib")
     for target in [binary, *destination.glob("*.dylib")]:
         for name in _dependencies(target):
-            if not name.startswith("@loader_path/") or not (target.parent / name.removeprefix("@loader_path/")).is_file():
+            if (
+                not name.startswith("@loader_path/")
+                or not (target.parent / name.removeprefix("@loader_path/")).is_file()
+            ):
                 raise RuntimeError(f"{target} 未正确重定位 {name}")
     print(f"已打包 {len(copied) - 1} 个动态库和插件")
+
+
+@dataclass
+class _WindowsImage:
+    headers: tuple[bytes, bytes]
+    sections: list[tuple[bytes, int, int, int, bytes]]
+    has_debug: bool = field(compare=False)
+
+
+def _windows_image(dll: Path) -> _WindowsImage | None:
+    """读取 x64 PE 的入口、运行段和 COFF 符号状态。跳过签名库和其他格式。"""
+    data = dll.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        return None
+    pe = struct.unpack_from("<I", data, 60)[0]
+    if pe + 24 > len(data) or data[pe : pe + 6] != b"PE\0\0\x64\x86":
+        return None
+    count, _, symbols, entries, header_size, flags = struct.unpack_from("<HIIIHH", data, pe + 6)
+    optional = pe + 24
+    if optional + header_size + 40 * count > len(data):
+        return None
+    if not flags & 0x2000 or header_size < 152 or data[optional : optional + 2] != b"\x0b\x02":
+        return None
+    # PE32+ 的第 5 个数据目录为 Authenticode 证书表。
+    if struct.unpack_from("<I", data, optional + 108)[0] < 5 or any(data[optional + 144 : optional + 152]):
+        return None
+    # 保留入口点、基址、对齐和全部数据目录（包括导入导出表）。
+    headers = data[optional + 16 : optional + 40], data[optional + 108 : optional + header_size]
+    strings = symbols + 18 * entries
+    runtime = []
+    has_debug = False
+    for i in range(count):
+        section = optional + header_size + 40 * i
+        name, size, address, raw, start, attrs = struct.unpack_from("<8sIIII12xI", data, section)
+        # MinGW 的 DWARF 段使用 COFF 长名称，且链接时标记为可丢弃。
+        if name.startswith(b"/") and attrs & 0x02000000:
+            offset = name[1:].rstrip(b"\0")
+            if offset.isdigit() and data.startswith(b".debug_", strings + int(offset)):
+                has_debug = True
+                continue
+        end = start + min(size, raw)
+        if end > len(data):
+            raise ValueError(f"{dll.name} 运行段超出文件范围")
+        runtime.append((name, address, size, attrs, data[start:end]))
+    return _WindowsImage(headers, runtime, bool(symbols and entries and has_debug))
+
+
+def _compact_windows(dlls: list[Path]) -> None:
+    """只清理发行副本的符号和调试数据，校验完成后才替换。"""
+    llvm = shutil.which("llvm-strip")
+    if not llvm:
+        bundled = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "LLVM/bin/llvm-strip.exe"
+        if not bundled.is_file():
+            print("未找到 llvm-strip，保留 GStreamer 调试信息")
+            return
+        llvm = str(bundled)
+    saved = 0
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        for dll in dlls:
+            original = _windows_image(dll)
+            if original is None or not original.has_debug:
+                continue
+            output = Path(directory) / dll.name
+            subprocess.run([llvm, "--strip-all", "-o", output, dll], check=True)
+            if _windows_image(output) != original:
+                raise ValueError(f"清理符号改变了 {dll.name} 的入口或运行段")
+            difference = dll.stat().st_size - output.stat().st_size
+            if difference > 0:
+                output.replace(dll)
+                saved += difference
+    print(f"GStreamer 符号清理节省 {saved / 2**20:.2f} MiB")
 
 
 def main() -> int:
@@ -137,6 +214,7 @@ def main() -> int:
     if missing:
         print("Missing GStreamer files:\n" + "\n".join(missing), file=sys.stderr)
         return 1
+    _compact_windows([OUT / name for name in dlls] + [OUT / f"{name}.dll" for name in plugins])
     print(f"Copied {len(dlls)} DLLs and {len(plugins)} plugins to {OUT}")
     return 0
 

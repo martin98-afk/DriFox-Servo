@@ -136,6 +136,16 @@ cargo build --release -j 3
 python3 scripts/package_gstreamer.py
 ```
 
+### 发行体积与兼容性
+
+v1.0.2 延续 v1.0.1 的发行配置。宿主与引擎保留 `opt-level = "s"`，网络、SVG 和滤镜相关依赖保留 `opt-level = 3`，启用完整 LTO、单编译单元和符号清理。
+
+- Windows 构建后运行 `python scripts/package_gstreamer.py`。脚本从 PATH 或 Program Files 下的 LLVM 目录查找 `llvm-strip`，只对发行副本中带 DWARF 段的未签名 x64 DLL 清理符号。替换前核对入口、映像基址、数据目录和运行段，无法找到工具时保留原库。
+- macOS 本地打包在提取 arm64 架构、修正加载路径后执行 `strip -x`，再对每个库签名。CI 只上传 macOS 宿主可执行文件，应用随附的媒体库由 DriFox 另行收集。
+- Linux 原生 x86_64 GNU 发行构建在检测到 [glibc 2.36 及以上](https://sourceware.org/pipermail/glibc-cvs/2022q2/078146.html) 时启用 [紧凑相对重定位](https://sourceware.org/binutils/docs/ld.html)。交叉编译、旧版 glibc 和无法确认版本的环境保留原链接行为。可用 `readelf -d target/release/drifox-servo-host` 检查 RELR 条目。
+
+在 `scripts` 目录运行 `python -m unittest -v test_package_gstreamer` 检查签名、运行段和重复打包。验证实际发行包时还需在目标系统加载插件、播放视频并回读 HTML 画面。
+
 ## CI
 
 `.github/workflows/build.yml` 在三个 runner 上并行构建：
@@ -156,7 +166,7 @@ python3 scripts/package_gstreamer.py
 
 下载后按平台放到主仓：
 
-- Windows：`native/bin/drifox-servo-host.exe`
+- Windows：将 ZIP 中的 `drifox-servo-host.exe` 和所有配套 DLL 一并解压到 `native/bin/`。
 - Linux：`native/bin/drifox-servo-host`（加可执行权限）
 - macOS：发布资产为 arm64 可执行文件。DriFox 打包时将配套的 GStreamer 运行库放在 `native/bin/lib/`。单独使用时请保留同级 `lib/` 目录，或安装官方 GStreamer 1.22.3 universal 运行包。
 
@@ -167,6 +177,12 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
 主仓 `plugins/qt_frontend/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v1.0.2
+
+- 继续使用 [Servo 引擎 6f9a3fc8d](https://github.com/martin98-afk/servo/commit/6f9a3fc8db5ee1e87d429901f277d675fdc87f11)，保留 v1.0.1 的编译优化等级、GStreamer 和共享画布协议。
+- Windows 发行 ZIP 清理未签名媒体库中的调试信息和 COFF 符号，保留原有插件清单。Linux x86_64 在满足条件的本机构建中启用紧凑相对重定位。
+- macOS 本地打包脚本在签名前清理媒体库的本地符号。GitHub Release 仍提供独立的 arm64 宿主文件。
 
 ## v1.0.1
 
