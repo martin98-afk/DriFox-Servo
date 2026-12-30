@@ -70,6 +70,8 @@ enum Command {
         #[serde(default)]
         quad_canvas: bool,
         #[serde(default)]
+        raster_canvas: bool,
+        #[serde(default)]
         native_rows: bool,
         #[serde(default)]
         frame_notice: bool,
@@ -899,7 +901,7 @@ struct Page {
     loading: Cell<bool>,
     pending_local_completion: Cell<bool>,
     dirty: Cell<bool>,
-    context: RefCell<Option<Rc<SoftwareRenderingContext>>>,
+    context: RefCell<Option<Rc<dyn RenderingContext>>>,
     popups: Rc<RefCell<Vec<WebView>>>,
     controls: RefCell<controls::Controls>,
     inspecting: Cell<bool>,
@@ -1575,6 +1577,7 @@ impl HostView {
         paired_canvas: bool,
         dense_canvas: bool,
         quad_canvas: bool,
+        raster_canvas: bool,
         native_rows: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let canvas = if shared_canvas
@@ -1589,6 +1592,7 @@ impl HostView {
                     paired_canvas
                 },
                 compact_canvas && dense_canvas && quad_canvas,
+                raster_canvas,
             )
         } else {
             None
@@ -1608,6 +1612,10 @@ impl HostView {
         }
         let mut location = location::Location::default();
         location.view = id;
+        let target: Rc<dyn RenderingContext> = match &canvas {
+            Some(group) => group.target.clone(),
+            None => context.clone(),
+        };
         let page = Rc::new(Page {
             location: Rc::new(location),
             document: RefCell::new(Some(Url::parse("about:blank")?)),
@@ -1617,11 +1625,11 @@ impl HostView {
             quad_canvas: canvas.as_ref().is_some_and(|c| c.quad),
             script_group: canvas.as_ref().and_then(|c| c.lane).unwrap_or(0) % 2,
             shared_canvas: canvas.is_some(),
-            context: RefCell::new(Some(context.clone())),
+            context: RefCell::new(Some(target.clone())),
             ..Page::default()
         });
         let user_content = Rc::new(servo::UserContentManager::new(engine));
-        let view = Self::build_webview(engine, context.clone(), &page, &user_content, 1.0, None);
+        let view = Self::build_webview(engine, target, &page, &user_content, 1.0, None);
         Ok(Self {
             native_rows: native_rows && cfg!(target_os = "macos"),
             frame_notice: false,
@@ -1658,7 +1666,7 @@ impl HostView {
     }
     fn build_webview(
         engine: &servo::Servo,
-        context: Rc<SoftwareRenderingContext>,
+        context: Rc<dyn RenderingContext>,
         page: &Rc<Page>,
         user_content: &Rc<servo::UserContentManager>,
         scale: f32,
@@ -1685,7 +1693,10 @@ impl HostView {
     fn replace_webview(&mut self, initial_url: Option<Url>) {
         let new_view = Self::build_webview(
             &self.engine,
-            self.context.clone(),
+            self.canvas
+                .as_ref()
+                .map(|canvas| canvas.target.clone())
+                .unwrap_or_else(|| self.context.clone()),
             &self.page,
             &self.user_content,
             self.scale,
@@ -2776,6 +2787,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 false,
                 false,
                 false,
+                false,
             )?,
         );
     }
@@ -2898,6 +2910,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         .values()
                         .map(|view| {
                             let page = &view.page;
+                            let size = view.canvas.as_ref().map_or_else(||view.context.size(), |c| c.target.size());
                             json!({
                                 "view_id": page.id,
                                 "remote": page.remote,
@@ -2907,8 +2920,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 "engine_byte_reuse": view.view.shared_byte_stats(),
                                 "canvas_capacity": view.canvas.as_ref().map_or(0, |canvas| canvas.capacity()),
                                 "canvas_admission_limit": view.canvas.as_ref().map_or(0, |canvas| canvas.admission_limit()),
-                                "surface_owner": views.values().find(|peer| Rc::ptr_eq(&peer.context, &view.context)).map(|peer| peer.page.id),
-                                "canvas_size": [view.context.size().width, view.context.size().height],
+                                "surface_owner": views.values().find(|peer| match (&peer.canvas, &view.canvas) {
+                                    (Some(a), Some(b)) => Rc::ptr_eq(&a.target, &b.target),
+                                    (None, None) => Rc::ptr_eq(&peer.context, &view.context),
+                                    _ => false,
+                                }).map(|peer| peer.page.id),
+                                "canvas_size": [size.width, size.height],
+                                "raster_canvas": view.canvas.as_ref().is_some_and(|c| c.isolated),
                                 "verified_native_reads": view.canvas.as_ref().map(|canvas| canvas.verified_rows.get()),
                                 "viewport": [view.view.viewport_rect().min.x, view.view.viewport_rect().min.y, view.view.viewport_rect().width(), view.view.viewport_rect().height()],
                                 "paused": view.frames_paused,
@@ -2977,6 +2995,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     paired_canvas,
                     dense_canvas,
                     quad_canvas,
+                    raster_canvas,
                     native_rows,
                     frame_notice,
                 } if shared && view_id != 0 => {
@@ -2992,6 +3011,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             paired_canvas,
                             dense_canvas,
                             quad_canvas,
+                            raster_canvas,
                             native_rows,
                         ) {
                             Ok(mut view) => {

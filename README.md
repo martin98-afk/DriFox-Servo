@@ -11,6 +11,7 @@ Cargo.toml           # crate 定义与依赖（../servo/components/servo）
 Cargo.lock
 src/main.rs          # 进程入口、命令表、事件循环
 src/canvas.rs        # 本地聊天分区合成、脏区读回与回执
+src/canvas/raster.rs # macOS 历史短正文的 SWGL 目标和默认帧缓冲
 src/frame_notice.rs  # 已协商的本地画布使用定长小端帧通知
 src/controls.rs      # 表单控件状态
 src/location.rs      # 地址栏状态
@@ -34,6 +35,19 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 - 偏好覆盖：键为 `servo::Preferences` 字段名（snake_case），值按字段类型校验，未知字段直接报错；`--dump-prefs` 输出全部字段与当前默认值。协议命令 `get_prefs` / `set_prefs` 可在运行时读取/更新（线程池、`layout_threads`、JS 引擎等启动时读取的偏好需重启宿主才生效）。
 
 开发构建单独为 `webrender_api`、`webrender`、`stylo` 和 `servo-layout` 设置 `opt-level = 2`，保留调试断言。后两项从第十二阶段起启用，首次编译这些依赖会更慢。发行构建的图形依赖优化见 [v1.0.1](#v101)。
+
+### 第 23 阶段 · macOS 短正文物理表面
+
+本地配套引擎为 Servo `3d8ba138b`。对 `--shared` 本地聊天中的已确认短正文，客户端可以在创建时请求独立的软件表面。
+
+```json
+{"view_id":1,"command":"create_view","canvas":true,"paired_canvas":true,"raster_canvas":true}
+```
+
+- 新字段可省略，默认关闭。仅 macOS、非远程、非紧凑、配对画布同时满足时启用。软件页无 WebGL 外部纹理接口，浏览器、富媒体、尚未确定内容的流式页沿用原生路径。不要把软件页交给未知类型的文档。旧宿主忽略新字段时仍走原生路径。
+- 逻辑脚本仍分两组。软件页各自持有一个 WebRender 渲染器和一个 SWGL 默认帧缓冲，共用小型原生上下文提供兼容接口。只在回调内借用锁定的 BGRA 字节，按真实行距、脏区和方向写入当前页面的帧映射。锁失败时走本页标准读回。映射和提交回执不变。原生组仍按原容量配对，绝不与软件页共用目标。
+- `debug_stats.views[]` 新增 `raster_canvas`。启用时 `canvas_capacity` 和 `canvas_admission_limit` 均为 1，`surface_owner` 是本页编号，`canvas_size` 取自实际绘制目标。可设置 `DRIFOX_CANVAS_VERIFY_READ=1` 逐字节比对直接读回和该目标的标准读回。不同后端的字形和透明混合会有舍入差异。
+- macOS 增加 SWGL 0.70、glow、image 和 surfman 依赖。发布配置优先优化 SWGL、WebRender、排版和字体。使用同级 Servo 构建，运行 `cargo +stable test --bin drifox-servo-host` 及 `cargo +stable build --release`。在客户端用 `DRIFOX_SWGL=0` 关闭新申请。分组与回收验证见客户端 `tests/perf/test_servo_shared_canvas.py` 中的 `test_mixed_raster_canvas`。
 
 ### 桌面端本地聊天共享画布
 

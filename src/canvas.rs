@@ -1,6 +1,8 @@
 //! 聊天卡片在同一个持久画布分区合成。Qt 仍各自持有映射和回执，
 //! 不向单个卡片发送整张画布。坐标始终使用左上角原点，仅读回时翻转。
 mod layout;
+#[cfg(target_os = "macos")]
+mod raster;
 use crate::frame_rows::write_patch;
 #[cfg(any(test, target_os = "macos"))]
 use crate::frame_rows::write_rows;
@@ -46,6 +48,7 @@ const STRIP_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct Canvas {
     surface: Rc<Surface>,
     compact: bool,
+    pub(super) isolated: bool,
     pub lane: Option<u32>,
     pub quad: bool,
     recycling: Cell<bool>,
@@ -55,6 +58,9 @@ pub(super) struct Canvas {
 // 紧凑面积契约的虚拟列表参与，最后一个逻辑组退出时销毁。
 pub(super) struct Surface {
     pub context: Rc<SoftwareRenderingContext>,
+    pub target: Rc<dyn RenderingContext>,
+    #[cfg(target_os = "macos")]
+    raster: Option<Rc<raster::Raster>>,
     layout_dirty: Cell<bool>,
     committed: RefCell<Vec<(servo::WebViewId, Option<PhysicalSize<u32>>)>>,
     waiting: Cell<bool>,
@@ -192,14 +198,19 @@ impl HostGraphics {
         compact: bool,
         paired: bool,
         quad: bool,
+        raster_canvas: bool,
     ) -> Option<Rc<Canvas>> {
         self.canvases.retain(|group| group.strong_count() > 0);
+        // 每张软件页面独立保留像素，避免热页引起整列的重绘。脚本仍分两组。
+        let isolated = cfg!(target_os = "macos") && paired && !compact && raster_canvas;
         if let Some(group) = self
             .canvases
             .iter()
             .filter_map(Weak::upgrade)
             .find(|group| {
-                group.lane.is_some() == paired
+                !isolated
+                    && !group.isolated
+                    && group.lane.is_some() == paired
                     && group.quad == quad
                     && group.compact == compact
                     && Rc::strong_count(group) <= group.admission_limit()
@@ -211,6 +222,8 @@ impl HostGraphics {
         // 四组共享时，任意一组都可能先退出。按活跃成员找空号，避免回收后重号。
         let peer = self.canvases.iter().filter_map(Weak::upgrade).find(|c| {
             paired
+                && !isolated
+                && !c.isolated
                 && c.compact == compact
                 && c.quad == quad
                 && c.lane.is_some()
@@ -230,23 +243,44 @@ impl HostGraphics {
             // 从仍有页面的画布借设备，无须额外保留全局强引用。独立上下文
             // 仍有自己的资源命名空间，驱动拒绝复用时退回独立设备。
             let size = PhysicalSize::new(1, 1);
-            let context = self
-                .canvases
-                .iter()
-                .find_map(Weak::upgrade)
-                .and_then(|c| {
-                    c.context
-                        .rendering_device()
-                        .create_retained_context(size)
-                        .ok()
-                })
-                .or_else(|| SoftwareRenderingContext::new_retained(size).ok())?;
-            if !supports_retained_extent(&context, layout::EDGE) {
-                return None;
-            }
+            let device = self.canvases.iter().find_map(Weak::upgrade);
+            let context = if isolated
+                && let Some(peer) = self
+                    .canvases
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|c| c.isolated)
+            {
+                peer.context.clone()
+            } else {
+                let context = device
+                    .and_then(|c| {
+                        c.context
+                            .rendering_device()
+                            .create_retained_context(size)
+                            .ok()
+                    })
+                    .or_else(|| SoftwareRenderingContext::new_retained(size).ok())?;
+                if !supports_retained_extent(&context, layout::EDGE) {
+                    return None;
+                }
+                Rc::new(context)
+            };
+            #[cfg(target_os = "macos")]
+            let raster = isolated.then(|| Rc::new(raster::Raster::new(context.clone())));
+            #[cfg(target_os = "macos")]
+            let target: Rc<dyn RenderingContext> = match &raster {
+                Some(gl) => gl.clone(),
+                None => context.clone(),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let target: Rc<dyn RenderingContext> = context.clone();
             (
                 Rc::new(Surface {
-                    context: Rc::new(context),
+                    context,
+                    target,
+                    #[cfg(target_os = "macos")]
+                    raster,
                     layout_dirty: Cell::new(true),
                     committed: RefCell::default(),
                     waiting: Cell::new(false),
@@ -260,7 +294,11 @@ impl HostGraphics {
                     probe: (std::env::var("DRIFOX_CANVAS_GPU_STATS").as_deref() == Ok("1"))
                         .then(ResourceProbe::default),
                 }),
-                paired.then_some(0),
+                paired.then_some(if isolated {
+                    (self.canvases.len() % 2) as u32
+                } else {
+                    0
+                }),
             )
         };
         let group = Rc::new(Canvas {
@@ -268,6 +306,7 @@ impl HostGraphics {
             lane,
             quad,
             compact,
+            isolated,
             recycling: Cell::new(false),
         });
         self.canvases.push(Rc::downgrade(&group));
@@ -385,7 +424,9 @@ impl Canvas {
     }
 
     pub(super) fn capacity(&self) -> usize {
-        if self.compact {
+        if self.isolated {
+            1
+        } else if self.compact {
             layout::COMPACT_PAGES
         } else {
             LEGACY_PAGES
@@ -400,7 +441,7 @@ impl Canvas {
     }
 
     pub(super) fn admission_limit(&self) -> usize {
-        if self.recycling.get() {
+        if self.recycling.get() && !self.isolated {
             LEGACY_PAGES
         } else {
             self.capacity()
@@ -529,7 +570,7 @@ impl Canvas {
             let started = first.frame_metrics.enabled.then(std::time::Instant::now);
             let damage = first.view.paint_with_damage();
             if let Some(probe) = &self.probe {
-                let size = self.context.size();
+                let size = self.target.size();
                 let mut bytes = [0; 6];
                 bytes[..5].copy_from_slice(&first.view.renderer_bytes());
                 bytes[5] = u64::from(size.width) * u64::from(size.height) * 4;
@@ -553,10 +594,10 @@ impl Canvas {
         {
             return Ok(());
         }
-        self.context
+        self.target
             .make_current()
             .map_err(|e| format!("无法切换共享画布 {e:?}"))?;
-        self.context.prepare_for_rendering();
+        self.target.prepare_for_rendering();
         #[cfg(target_os = "macos")]
         {
             // 一个物理表面只同步一次。无映射页保留原管道交付方式。
@@ -577,7 +618,7 @@ impl Canvas {
                 && std::env::var_os("DRIFOX_CANVAS_GL_READ").is_none()
             {
                 if verify {
-                    let ctx = &self.context;
+                    let ctx = &self.target;
                     for v in members.iter().filter(|v| eligible(v)) {
                         let rect = v.view.viewport_rect();
                         let mut reference =
@@ -597,7 +638,7 @@ impl Canvas {
                         );
                         let mut direct = vec![0; reference.len()];
                         assert_eq!(
-                            surface::visit(ctx, |source| {
+                            self.visit_pixels(|source| {
                                 if !v.native_rows {
                                     return source.read(rect, &mut direct);
                                 }
@@ -621,19 +662,18 @@ impl Canvas {
                         ctx.prepare_for_rendering();
                     }
                 }
-                let completed =
-                    surface::visit(&self.context, |source| -> Result<(), Box<dyn Error>> {
-                        for v in members.iter_mut().filter(|v| eligible(v)) {
-                            if let Some(rect) = v.pending_damage.take() {
-                                self.read(v, rect, scratch, Some(source))?;
-                            }
+                let completed = self.visit_pixels(|source| -> Result<(), Box<dyn Error>> {
+                    for v in members.iter_mut().filter(|v| eligible(v)) {
+                        if let Some(rect) = v.pending_damage.take() {
+                            self.read(v, rect, scratch, Some(source))?;
                         }
-                        Ok(())
-                    });
+                    }
+                    Ok(())
+                });
                 if let Some(result) = completed {
                     result?;
                 }
-                self.context.prepare_for_rendering();
+                self.target.prepare_for_rendering();
             }
         }
         // 某一页尚未回执，不阻塞同组其他页面。积累该页脏区，从最新画面补读。
@@ -652,6 +692,14 @@ impl Canvas {
             }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn visit_pixels<T>(&self, consume: impl FnOnce(&surface::Pixels) -> T) -> Option<T> {
+        if let Some(target) = &self.raster {
+            return surface::visit_raster(target, consume);
+        }
+        surface::visit(&self.context, consume)
     }
 
     fn read(
@@ -675,7 +723,7 @@ impl Canvas {
             patch = region;
         }
         let enabled = v.frame_metrics.enabled;
-        let ctx = &self.context;
+        let ctx = &self.target;
         let mut readback_ns = 0;
         let mut dirty_compare_ns = 0;
         let mut damage: Option<(usize, usize, usize, usize)> = None;

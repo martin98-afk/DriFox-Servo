@@ -36,7 +36,9 @@ pub(super) struct Pixels {
 impl Drop for Pixels {
     fn drop(&mut self) {
         // 与唯一一次成功的只读锁配对，回调退出前不归还表面。
-        unsafe { IOSurfaceUnlock(self.owner, READ_ONLY, std::ptr::null_mut()) };
+        if !self.owner.is_null() {
+            unsafe { IOSurfaceUnlock(self.owner, READ_ONLY, std::ptr::null_mut()) };
+        }
     }
 }
 
@@ -103,6 +105,38 @@ impl Buffer {
         // 上面已检查矩形和连续目标大小。仅交换红蓝，不做色彩或预乘转换。
         unsafe { vImagePermuteChannels_ARGB8888(&src, &dst, [2, 1, 0, 3].as_ptr(), 0) == 0 }
     }
+}
+
+// SWGL 的默认帧缓冲也是自底向上的 BGRA。先兑现延迟清屏，再持锁
+// 借出像素，锁定期间不切换上下文、不重新分配纹理、不调用 GL。
+pub(super) fn visit_raster<T>(
+    target: &super::raster::Raster,
+    consume: impl FnOnce(&Pixels) -> T,
+) -> Option<T> {
+    target.prepare_for_rendering();
+    let locked = target.gl.lock_framebuffer(0)?;
+    let (data, width, height, stride) = locked.get_buffer();
+    let size = target.size();
+    if data.is_null()
+        || width <= 0
+        || height <= 0
+        || width as u32 != size.width
+        || height as u32 != size.height
+        || stride < width.checked_mul(4)?
+        || (stride as usize).checked_mul(height as usize)? > isize::MAX as usize
+    {
+        return None;
+    }
+    let pixels = Pixels {
+        owner: std::ptr::null(),
+        buffer: Buffer {
+            data,
+            height: height as usize,
+            width: width as usize,
+            stride: stride as usize,
+        },
+    };
+    Some(consume(&pixels))
 }
 
 pub(super) fn visit<T>(

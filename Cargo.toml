@@ -29,6 +29,12 @@ servo = { path = "../servo/components/servo", default-features = false, features
 servo-base = { path = "../servo/components/shared/base" }
 url = { version = "2", features = ["serde"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+swgl = "0.70"
+glow = "0.17"
+image = { version = "0.25", default-features = false }
+surfman = "0.14"
+
 [target.'cfg(unix)'.dependencies]
 memmap2 = "0.9"
 libc = "0.2"
@@ -58,6 +64,13 @@ strip = true
 
 # 与高分屏实测配置保持一致，单独优化 SVG 解析、栅格化及滤镜路径。
 [profile.release.package]
+# 共享视口每帧要处理场景、图块和字形，对前台渲染路径优先做速度优化。
+swgl = { opt-level = 3 }
+webrender = { opt-level = 3 }
+webrender_api = { opt-level = 3 }
+servo-paint = { opt-level = 3 }
+servo-layout = { opt-level = 3 }
+servo-fonts = { opt-level = 3 }
 servo-net = { opt-level = 3 }
 resvg = { opt-level = 3 }
 usvg = { opt-level = 3 }
