@@ -38,7 +38,7 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 
 ### 第 23 阶段 · macOS 短正文物理表面
 
-本地配套引擎为 Servo `3d8ba138b`。对 `--shared` 本地聊天中的已确认短正文，客户端可以在创建时请求独立的软件表面。
+第 23 阶段的渲染改动来自 Servo `3d8ba138b`，发行引擎见 [v1.0.3](#v103)。对 `--shared` 本地聊天中的已确认短正文，客户端可以在创建时请求独立的软件表面。
 
 ```json
 {"view_id":1,"command":"create_view","canvas":true,"paired_canvas":true,"raster_canvas":true}
@@ -51,7 +51,7 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 
 ### 桌面端本地聊天共享画布
 
-本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.1](#v101)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
+本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.3](#v103)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
 
 - 在 `--shared` 本地进程中发送 `{"view_id":1,"command":"create_view","canvas":true}`，以返回的 `ready.canvas` 为准。未申请、远程页、不支持的平台或画布创建失败时继续使用独立上下文。画布页不提供异步共享纹理，使用各自的帧映射。
 - v1.0.0 对启用会话行的共享画布默认开放第二十一阶段，收到 `ready.compact_lines` 时启用只读原图交接。历史行预压缩仍需客户端显式设置 `DRIFOX_HISTORY_PRECOMPRESS=1`，首程尾延迟有回退风险。额外编译优化的 `target/stage21-tuned/drifox-servo-host` 仅用于对照。
@@ -191,6 +191,12 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
 主仓 `plugins/qt_frontend/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v1.0.3
+
+- 配套 [Servo 引擎 59c148703](https://github.com/martin98-afk/servo/commit/59c148703f5e45c346b6d12eabf588fbda58b197)，合入第 22 阶段的文档来源、模块脚本、WebGL 和字体排版更新，保留顶层 `await` 异常上报及回归用例。
+- 第 23 阶段允许 macOS 客户端按页申请独立 SWGL 短正文目标和直接读回。继续支持原生共享画布与 GStreamer。未请求新字段的客户端保持原有路径。
+- 保留 v1.0.2 的三平台打包流程。发布配置对 WebRender、SWGL、排版和字体相关包使用速度优化。DriFox 集成时需同步更新 `plugins/qt_frontend/resources/servo/VERSION` 和 `native/servo-host/VERSION`。
 
 ## v1.0.2
 
