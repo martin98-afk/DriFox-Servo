@@ -890,7 +890,7 @@ fn cursor_shape(cursor: servo::Cursor) -> Value {
 struct Page {
     paired_canvas: bool,
     quad_canvas: bool,
-    script_group: u32,
+    script_group: Cell<u32>,
     shared_canvas: bool,
     id: u32,
     document: RefCell<Option<Url>>,
@@ -1623,7 +1623,7 @@ impl HostView {
             id,
             paired_canvas: !compact_canvas && canvas.as_ref().is_some_and(|c| c.lane.is_some()),
             quad_canvas: canvas.as_ref().is_some_and(|c| c.quad),
-            script_group: canvas.as_ref().and_then(|c| c.lane).unwrap_or(0) % 2,
+            script_group: Cell::new(0),
             shared_canvas: canvas.is_some(),
             context: RefCell::new(Some(target.clone())),
             ..Page::default()
@@ -1677,7 +1677,7 @@ impl HostView {
             .user_content_manager(user_content.clone())
             .hidpi_scale_factor(euclid::Scale::new(scale));
         if page.shared_canvas {
-            builder = builder.local_script_group(page.script_group);
+            builder = builder.local_script_group(page.script_group.get());
         }
         if let Some(url) = initial_url {
             builder = builder.url(url);
@@ -1691,6 +1691,9 @@ impl HostView {
     // 存活；重复加载因此线性堆积。重建 WebView 并丢弃旧实例，让 `CloseWebView` 一起关闭
     // 旧浏览上下文中保留的所有 pipeline。
     fn replace_webview(&mut self, initial_url: Option<Url>) {
+        if let Some(canvas) = &self.canvas {
+            self.page.script_group.set(canvas.next_script_group());
+        }
         let new_view = Self::build_webview(
             &self.engine,
             self.canvas
@@ -2655,7 +2658,14 @@ fn build_preferences(
     // 会话历史会把旧页面 pipeline 留在内存里供前进/后退即时恢复，Servo 默认最多 20 份活页面。
     // 内置浏览器等远程页按整页体量太重，收紧到 8 步：更早的条目仍可后退，但 trim_history 已把
     // 其 pipeline 淘汰成待重载，退到那里会整页重载。本地页靠重建 WebView 已不保留历史。
-    preferences.session_history_max_length = 8;
+    preferences.session_history_max_length = if remote { 8 } else { 0 };
+    if !remote {
+        // 卡片脚本的 DOM 生命周期短，不让空闲块与上一个大文档的分配门槛长驻。
+        preferences.js_mem_gc_empty_chunk_count_min = 0;
+        preferences.js_mem_gc_malloc_threshold_base_mb = 12;
+        preferences.js_mem_gc_urgent_threshold_mb = 6;
+        preferences.js_mem_gc_high_frequency_heap_growth_max = 180;
+    }
     if let Some(port) = debug_port {
         preferences.devtools_server_enabled = true;
         preferences.devtools_server_listen_address = format!("127.0.0.1:{port}");
@@ -2771,8 +2781,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shared = args.iter().any(|arg| arg == "--shared");
     let mut graphics = HostGraphics::default();
     let mut views = BTreeMap::new();
-    let mut closed_views_since_pressure = 0u8;
-    let mut allocator_pressure_pending = false;
+    let mut retired_documents = 0u64;
     if !shared {
         views.insert(
             0,
@@ -2821,6 +2830,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             match rx.recv_timeout(idle_release::QUIET) {
                 Ok(ev) => ev,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 帧映射和可见像素仍由前端持有。这里只释放同步读回已用完的暂存区。
+                    graphics.canvas_scratch = canvas::Readback::default();
+                    for view in views.values_mut() {
+                        if !view.page.remote && !view.awaiting_frame {
+                            view.readback = Vec::new();
+                        }
+                    }
                     graphics.idle_release.flush();
                     continue;
                 }
@@ -2915,6 +2931,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 "view_id": page.id,
                                 "remote": page.remote,
                                 "shared_canvas": page.shared_canvas,
+                                "script_group": page.script_group.get(),
                                 "retained_scene": view.view.retained_scene_stats(),
                                 "script_frames": view.view.shared_frame_stats(),
                                 "engine_byte_reuse": view.view.shared_byte_stats(),
@@ -2959,6 +2976,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             "value": {
                                 "pid": std::process::id(),
                                 "gpu_stats": canvas::gpu_stats(),
+                                "retired_documents": retired_documents,
                                 "canvas_scratch_bytes": graphics.canvas_scratch.bytes(),
                                 "direct_acks": ack_count,
                                 "allocator_idle": [graphics.idle_release.requests, graphics.idle_release.batches, graphics.idle_release.released],
@@ -3031,17 +3049,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                             removed.view.hide();
                             canvas.member_closed();
                         }
-                        closed_views_since_pressure += 1;
-                        if closed_views_since_pressure >= 5 {
-                            closed_views_since_pressure = 0;
-                            allocator_pressure_pending = true;
-                        }
+                        drop(removed);
+                        retired_documents += 1;
+                        graphics.idle_release.request(true);
                     }
                 }
                 command => {
                     if let Some(view) = views.get_mut(&view_id) {
+                        let previous = view.view.id();
+                        let parked = !view.frames_paused
+                            && matches!(command, Command::PauseFrames { paused: true });
                         if let Err(error) = view.command(command) {
                             message(view_id, json!({"event":"error","text":error.to_string()}));
+                        }
+                        if shared && !view.page.remote {
+                            if previous != view.view.id() {
+                                retired_documents += 1;
+                                graphics.idle_release.request(true);
+                            } else if parked {
+                                graphics.idle_release.request(true);
+                            }
                         }
                     }
                 }
@@ -3061,10 +3088,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         batched = 0;
         engine.spin_event_loop();
-        if allocator_pressure_pending {
-            allocator_pressure_pending = false;
-            graphics.idle_release.request(shared && *SESSION_ROWS);
-        }
         graphics.paint_canvases(&mut views)?;
         for view in views.values_mut().filter(|v| v.canvas.is_none()) {
             view.paint()?;

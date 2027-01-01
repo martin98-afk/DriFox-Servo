@@ -69,6 +69,7 @@ pub(super) struct Surface {
     reclaim: Cell<bool>,
     occupied_peak: Cell<usize>,
     pixel_peak: Cell<u64>,
+    document_counts: [Cell<u32>; 2],
     scheduled: Cell<bool>,
     pub verified_rows: Cell<u64>,
     probe: Option<ResourceProbe>,
@@ -174,6 +175,20 @@ pub(super) fn can_batch(event: &Event, views: &BTreeMap<u32, HostView>) -> bool 
     ) && views
         .get(&request.view_id)
         .is_some_and(|view| view.canvas.is_some())
+}
+
+fn script_group(lane: u32, document_index: u32) -> u32 {
+    lane + 2 * ((document_index / 6) % 2)
+}
+
+#[test]
+fn document_groups_are_bounded_and_keep_lanes_separate() {
+    for index in 0..48 {
+        assert_eq!(script_group(0, index) % 2, 0);
+        assert_eq!(script_group(1, index) % 2, 1);
+        assert_ne!(script_group(0, index), script_group(0, index + 6));
+        assert_eq!(script_group(1, index), script_group(1, index + 12));
+    }
 }
 
 impl std::ops::Deref for Canvas {
@@ -289,6 +304,7 @@ impl HostGraphics {
                     reclaim: Cell::new(false),
                     occupied_peak: Cell::new(0),
                     pixel_peak: Cell::new(0),
+                    document_counts: Default::default(),
                     scheduled: Cell::new(false),
                     verified_rows: Cell::new(0),
                     probe: (std::env::var("DRIFOX_CANVAS_GPU_STATS").as_deref() == Ok("1"))
@@ -369,7 +385,7 @@ impl HostGraphics {
         // 先归还暂存区，再向分配器申请释放。避免恰好错过最大的一块空闲内存。
         self.canvas_scratch.trim(limit);
         if reclaim {
-            self.idle_release.request(*super::SESSION_ROWS);
+            self.idle_release.request(true);
         }
         let Some(first) = work else {
             return Ok(());
@@ -421,6 +437,16 @@ impl Canvas {
             && !self.waiting.get()
             && !self.reclaim.get()
             && !self.scheduled.get()
+    }
+
+    // 本地卡片在同一表面共享脚本线程。给后续文档轮换分组，让旧组最后一个
+    // 文档关闭时能销毁整个 JS 堆。每个通道最多两组，不迁移仍可见的文档。
+    pub(super) fn next_script_group(&self) -> u32 {
+        let lane = self.lane.unwrap_or(0) % 2;
+        let count = &self.document_counts[lane as usize];
+        let index = count.get();
+        count.set(index.wrapping_add(1));
+        script_group(lane, index)
     }
 
     pub(super) fn capacity(&self) -> usize {

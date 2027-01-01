@@ -51,7 +51,7 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 
 ### 桌面端本地聊天共享画布
 
-本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.3](#v103)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
+本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.5](#v105)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
 
 - 在 `--shared` 本地进程中发送 `{"view_id":1,"command":"create_view","canvas":true}`，以返回的 `ready.canvas` 为准。未申请、远程页、不支持的平台或画布创建失败时继续使用独立上下文。画布页不提供异步共享纹理，使用各自的帧映射。
 - v1.0.0 对启用会话行的共享画布默认开放第二十一阶段，收到 `ready.compact_lines` 时启用只读原图交接。历史行预压缩仍需客户端显式设置 `DRIFOX_HISTORY_PRECOMPRESS=1`，首程尾延迟有回退风险。额外编译优化的 `target/stage21-tuned/drifox-servo-host` 仅用于对照。
@@ -192,6 +192,12 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 
 主仓 `plugins/qt_frontend/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
 
+## v1.0.5
+
+- 配套 [Servo 引擎 7c856d5d8](https://github.com/martin98-afk/servo/commit/7c856d5d8e4c1874a65fa0601a938f65974c493d)。本地消息减少存活的历史文档，按画布通道轮换脚本组，降低短生命周期脚本的垃圾回收阈值。远程浏览仍保留八步历史。
+- 本地视图替换、关闭、暂停和画布收缩后的回收请求合并处理。宿主空闲 100 毫秒后释放读回暂存区，并请求分配器回收空闲内存，保留前端仍持有的帧。
+- 可通过 `debug_stats` 的 `retired_documents` 和 `script_group` 检查视图替换和脚本分组情况。
+
 ## v1.0.3
 
 - 配套 [Servo 引擎 59c148703](https://github.com/martin98-afk/servo/commit/59c148703f5e45c346b6d12eabf588fbda58b197)，合入第 22 阶段的文档来源、模块脚本、WebGL 和字体排版更新，保留顶层 `await` 异常上报及回归用例。
@@ -316,6 +322,12 @@ cargo +stable check --tests --target x86_64-unknown-linux-gnu
 共享帧映射按视口 RGBA 像素所需的字节数分配，最大仍为每视图 128 MiB。暂停页面会释放映射与 GPU 读回缓冲，并将渲染 surface 缩至 1 × 1。恢复时主程序先下发当前映射和视口，再解除暂停。视口收缩到旧读回容量的一半或更小时，宿主会丢弃高水位分配并按当前帧重建。
 
 共享帧事件额外包含变化矩形的首尾行列，Qt 只复制和更新这一区域，完整图像与颜色输出保持一致。这些调整不改变帧回执和 RGBA 输出。进程 RSS 与 phys_footprint 的变化需在目标平台上单独测量。
+
+本地消息不保留旧导航的存活历史管线。共享画布的每条通道每六次文档替换切换一次脚本组，两组交替，仍在显示的文档保留原组。远程浏览页仍保留八步历史，沿用原脚本堆设置。
+
+文档替换、关闭、暂停和画布收缩触发合并回收。宿主事件队列连续空闲 100 毫秒时先归还临时读回区，保留仍在使用的帧映射和待确认帧，再向分配器申请归还空闲块。macOS 使用 `malloc_zone_pressure_relief`，Windows 合并进程默认堆，glibc Linux 调用 `malloc_trim`，其他 libc 仅释放持有的缓冲。各平台均不强制清空工作集。
+
+`debug_stats` 的 `retired_documents` 累计已关闭或替换的视图，不能据此推算已回收的字节数。`allocator_idle` 依次记录请求数、合并后批数、分配器报告的字节数。后者在不报告字节数时为零。实际效果应结合 RSS、物理占用、存活视图和临时读回区观察。
 
 ## 同步
 
