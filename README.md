@@ -51,7 +51,7 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 
 ### 桌面端本地聊天共享画布
 
-本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.5](#v105)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
+本分支需要同级 Servo 仓库提供 `SoftwareRenderingContext::new_retained`、`WebView::paint_with_damage` 和分区接口。当前配套提交见 [v1.0.6](#v106)，共享画布与外部路径启动配置见 [v1.0.0](#v100)。
 
 - 在 `--shared` 本地进程中发送 `{"view_id":1,"command":"create_view","canvas":true}`，以返回的 `ready.canvas` 为准。未申请、远程页、不支持的平台或画布创建失败时继续使用独立上下文。画布页不提供异步共享纹理，使用各自的帧映射。
 - v1.0.0 对启用会话行的共享画布默认开放第二十一阶段，收到 `ready.compact_lines` 时启用只读原图交接。历史行预压缩仍需客户端显式设置 `DRIFOX_HISTORY_PRECOMPRESS=1`，首程尾延迟有回退风险。额外编译优化的 `target/stage21-tuned/drifox-servo-host` 仅用于对照。
@@ -90,7 +90,7 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 - 共享画布使用 Servo 的 `sync_shared_viewports` 一次提交可见列表和分区。队列内连续到达的画布映射、尺寸、位置和暂停命令最多合并 16 条，不额外等待，遇到输入、脚本、唤醒或帧回执先完成本批处理。
 - 共享画布与独立视图的 GL 读回共用差分逻辑。发布前按四通道像素比较变化行，用二分查找扩展左右边界，映射内只复制各变化行的必要列区间，向 Qt 报告包围全部变化的矩形。映射和回执仍按页面隔离。
 - `pause_frames` 释放该页映射，组内最后一页暂停时表面缩为 1×1。恢复先发送帧映射和尺寸再解除暂停。所有组串行共用一个临时读回区，每次只借用所需前缀。容量至少 1 MiB 且最大活动页所需字节减半时回收，全部暂停时直接释放。
-- 调试命令 `debug_stats` 的顶层 `canvas_scratch_bytes` 统计共享读回区，独立视图的 `readback_bytes` 仍按页统计。顶层 `canvas_count` 为存活画布数。每页另有 `shared_canvas`、`canvas_size`、`viewport`，以及分组容量 `canvas_capacity` 和当前接纳上限 `canvas_admission_limit`。启用帧统计时同一次画布合成用时只计入首个发布的页面。
+- 调试命令 `debug_stats` 的顶层 `canvas_scratch_bytes` 统计共享画布与持久独立页共用的读回区，普通交换链视图的 `readback_bytes` 按页统计。顶层 `canvas_count` 为存活画布数。每页另有 `shared_canvas`、`canvas_size`、`viewport`，以及分组容量 `canvas_capacity` 和当前接纳上限 `canvas_admission_limit`。启用帧统计时同一次画布合成用时只计入首个发布的页面。
 
 ### macOS 纹理协商
 
@@ -105,7 +105,7 @@ vendor/surfman/      # surfman 0.14 本地副本（WGL/X11 后端）
 
 ### Windows 与 Linux 原生共享
 
-`ready.shared_texture` 在 Windows 返回 `dxgi`，在 Linux 返回 `dmabuf`。Qt 按视图创建私有接收端，使用 `surface_stream` 协商。Windows 事件携带 `handle`，Qt ANGLE 通过 `eglCreatePbufferFromClientBuffer` 导入。Linux 事件携带 `fourcc`、`stride`、`offset` 和 `modifier`，文件描述符通过 Unix datagram 的 `SCM_RIGHTS` 传递，Qt 使用 dma-buf EGL image 导入。只支持单平面 32 位 RGBA/BGRA surface。
+`ready.shared_texture` 在允许纹理交付的 Windows 视图返回 `dxgi`，在 Linux 返回 `dmabuf`，共享画布与本地持久像素页返回空串。Qt 按视图创建私有接收端，使用 `surface_stream` 协商。Windows 事件携带 `handle`，Qt ANGLE 通过 `eglCreatePbufferFromClientBuffer` 导入。Linux 事件携带 `fourcc`、`stride`、`offset` 和 `modifier`，文件描述符通过 Unix datagram 的 `SCM_RIGHTS` 传递，Qt 使用 dma-buf EGL image 导入。只支持单平面 32 位 RGBA/BGRA surface。
 
 Windows WARP、Linux 软件 rasterizer、缺少 EGL/ANGLE 导入扩展或导入失败时会自动回退像素帧。设置 `DRIFOX_SERVO_SHARED_TEXTURE=0` 可在启动前关闭所有平台的共享纹理。当前平台无法提供 native GPU surface 时，协议仍保持原有 `frame` 和共享内存路径。
 
@@ -191,6 +191,12 @@ DRIFOX_SERVO_HOST=/path/to/drifox-servo-host
 ```
 
 主仓 `plugins/qt_frontend/widgets/servo_view.py` 会优先读取 `DRIFOX_SERVO_HOST`，其次找 `native/bin`。
+
+## v1.0.6
+
+- 配套 [Servo 引擎 0461eb1df](https://github.com/martin98-afk/servo/commit/0461eb1df4f89c99020258e1be7f9d3e49610aa4)。Windows 可见本地页在宿主脚本更新内容后缩短绘制等待，保留动画调度和帧回执。
+- Windows 本地 ANGLE 软件独立页按变化区域分带读回，减少大页面的常驻像素缓冲。共享画布在最后一页关闭后仍可复用设备，减少反复切换会话的句柄和内存增长。
+- 详见 [Windows 离屏对照](https://github.com/martin98-afk/servo/blob/0461eb1df4f89c99020258e1be7f9d3e49610aa4/docs/components/rendering-performance.md) 和下方的设备生命周期测试。开发构建对照不代表正式包在所有机器上的表现。
 
 ## v1.0.5
 
@@ -303,7 +309,11 @@ export DRIFOX_STAGE17=1 DRIFOX_STAGE18=1 DRIFOX_STAGE19=1 DRIFOX_STAGE20=1 DRIFO
 
 构建时请把 [DriFox 使用的 Servo 分支](https://github.com/martin98-afk/servo/tree/main) 放在同级 `../servo`，需要其中的 `SoftwareRenderingContext::rendering_device()` 接口。
 
-Windows 使用 ANGLE 时，每个宿主在渲染线程复用一个 D3D11 设备。视图各自拥有 GL 上下文、交换链和帧映射，关闭时独立销毁。设备句柄不保留首个视图，空闲复用期间也能用于新页面。WGL 与其他平台保持原有路径。
+Windows 使用 ANGLE 时，独立视图和共享画布各复用一个 D3D11 设备，允许两类视图选择不同适配器。最后一张画布关闭后，进程只保留画布设备供下次建页使用。复用失败时回退独立页。WGL 和其他平台保留原来的设备选择方式。
+
+Windows 本地独立页在 ANGLE 软件档下默认使用持久表面。按绘制损伤分带读回，映射有效时各页共用最多 2 MiB 暂存区。首帧、尺寸变化、映射换代和恢复显示重新交付完整像素。每页仍独立确认 `presented`，不加入共享脚本组，帧事件的 `canvas` 为假。无可用映射时通过管道发送整帧。显式 `DRIFOX_SERVO_GRAPHICS=accelerated`、远程页及持久表面创建失败的页面沿用交换链。
+
+使用已安装 psutil 的 Python，设置 `DRIFOX_SERVO_HOST` 为待测可执行文件路径，将 Qt 的 ANGLE 库目录加入 PATH 后运行 `python scripts/test_retained_pixels.py`。测试强制 WARP，使用临时目录验证整幅 RGBA、局部更新、换映射、暂停恢复、管道回退，以及同进程反复销毁最后一张画布后的句柄数。
 
 在 DriFox 主仓把 `DRIFOX_SERVO_HOST` 指向待测程序后执行 `pytest tests/perf/test_servo_view_churn.py -s`。测试会强制使用 WARP，保留一页并反复开关其他页，比较预热后的私有内存与句柄数，并验证保留页能继续重绘。
 

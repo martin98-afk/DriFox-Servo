@@ -199,6 +199,32 @@ impl std::ops::Deref for Canvas {
 }
 
 impl HostGraphics {
+    fn create_canvas_context(&mut self) -> Option<SoftwareRenderingContext> {
+        let size = PhysicalSize::new(1, 1);
+        // Qt ANGLE 会保留已创建的 D3D11 设备。最后一张画布关闭后，
+        // 仅留设备供下轮复用，不保留页面、上下文、帧缓冲或纹理。
+        #[cfg(windows)]
+        if let Some(device) = &self.canvas_device {
+            return device.create_retained_context(size).ok();
+        }
+        let context = self
+            .canvases
+            .iter()
+            .find_map(Weak::upgrade)
+            .and_then(|c| {
+                c.context
+                    .rendering_device()
+                    .create_retained_context(size)
+                    .ok()
+            })
+            .or_else(|| SoftwareRenderingContext::new_retained(size).ok())?;
+        #[cfg(windows)]
+        if context.gleam_gl_api().get_type() == gl::GlType::Gles {
+            self.canvas_device = Some(context.rendering_device());
+        }
+        Some(context)
+    }
+
     pub(super) fn surface_count(&self) -> usize {
         self.canvases
             .iter()
@@ -255,10 +281,6 @@ impl HostGraphics {
             peer.invalidate();
             (peer.surface.clone(), Some(used.trailing_ones()))
         } else {
-            // 从仍有页面的画布借设备，无须额外保留全局强引用。独立上下文
-            // 仍有自己的资源命名空间，驱动拒绝复用时退回独立设备。
-            let size = PhysicalSize::new(1, 1);
-            let device = self.canvases.iter().find_map(Weak::upgrade);
             let context = if isolated
                 && let Some(peer) = self
                     .canvases
@@ -268,14 +290,7 @@ impl HostGraphics {
             {
                 peer.context.clone()
             } else {
-                let context = device
-                    .and_then(|c| {
-                        c.context
-                            .rendering_device()
-                            .create_retained_context(size)
-                            .ok()
-                    })
-                    .or_else(|| SoftwareRenderingContext::new_retained(size).ok())?;
+                let context = self.create_canvas_context()?;
                 if !supports_retained_extent(&context, layout::EDGE) {
                     return None;
                 }
@@ -334,8 +349,7 @@ impl HostGraphics {
         views: &mut BTreeMap<u32, HostView>,
     ) -> Result<(), Box<dyn Error>> {
         self.canvases.retain(|group| group.strong_count() > 0);
-        if self.canvases.is_empty() {
-            self.canvas_scratch.trim(0);
+        if self.canvases.is_empty() && self.canvas_scratch.bytes() == 0 {
             return Ok(());
         }
         let mut limit = 0;
@@ -344,6 +358,9 @@ impl HostGraphics {
         let mut multiple = false;
         let mut reclaim = false;
         for v in views.values() {
+            if !v.frames_paused && (v.canvas.is_some() || v.context.retains_back_buffer()) {
+                limit = limit.max(v.viewport.width as usize * v.viewport.height as usize * 4);
+            }
             let Some(canvas) = &v.canvas else {
                 continue;
             };
@@ -366,9 +383,6 @@ impl HostGraphics {
                         .set(occupied_pixels(&canvas.committed.borrow()));
                     reclaim = true;
                 }
-            }
-            if !v.frames_paused {
-                limit = limit.max(v.viewport.width as usize * v.viewport.height as usize * 4);
             }
             if canvas.layout_dirty.get()
                 || (!v.frames_paused
@@ -691,7 +705,13 @@ impl Canvas {
                 let completed = self.visit_pixels(|source| -> Result<(), Box<dyn Error>> {
                     for v in members.iter_mut().filter(|v| eligible(v)) {
                         if let Some(rect) = v.pending_damage.take() {
-                            self.read(v, rect, scratch, Some(source))?;
+                            scratch.publish(
+                                &*self.target,
+                                &self.paint_ns,
+                                v,
+                                rect,
+                                Some(source),
+                            )?;
                         }
                     }
                     Ok(())
@@ -708,10 +728,11 @@ impl Canvas {
             .filter(|v| !v.frames_paused && !v.awaiting_frame)
         {
             if let Some(rect) = v.pending_damage.take() {
-                self.read(
+                scratch.publish(
+                    &*self.target,
+                    &self.paint_ns,
                     v,
                     rect,
-                    scratch,
                     #[cfg(target_os = "macos")]
                     None,
                 )?;
@@ -727,12 +748,16 @@ impl Canvas {
         }
         surface::visit(&self.context, consume)
     }
+}
 
-    fn read(
-        &self,
+impl Readback {
+    // 独立持久表面和多页画布使用相同的读回、行翻转与回执规则。
+    pub(super) fn publish(
+        &mut self,
+        ctx: &dyn RenderingContext,
+        paint_ns: &Cell<u64>,
         v: &mut HostView,
         rect: DeviceIntRect,
-        scratch: &mut Readback,
         #[cfg(target_os = "macos")] source: Option<&surface::Pixels>,
     ) -> Result<(), Box<dyn Error>> {
         let region = v.view.viewport_rect();
@@ -749,7 +774,6 @@ impl Canvas {
             patch = region;
         }
         let enabled = v.frame_metrics.enabled;
-        let ctx = &self.target;
         let mut readback_ns = 0;
         let mut dirty_compare_ns = 0;
         let mut damage: Option<(usize, usize, usize, usize)> = None;
@@ -785,7 +809,7 @@ impl Canvas {
         };
         if !direct {
             for strip in strips(patch, mapped) {
-                let pixels = scratch.patch(strip.width() as usize * strip.height() as usize * 4);
+                let pixels = self.patch(strip.width() as usize * strip.height() as usize * 4);
                 let read = enabled.then(std::time::Instant::now);
                 #[cfg(not(target_os = "macos"))]
                 let copied = false;
@@ -828,7 +852,7 @@ impl Canvas {
                 let Some(dest) = target.as_deref_mut() else {
                     packet_rows(v.page.id, w as u32, h as u32, pixels)?;
                     // 切换映射时临时走整帧管道，不能让大图常驻共享读回区。
-                    scratch.trim(w * h * 4);
+                    self.trim(w * h * 4);
                     v.awaiting_frame = true;
                     v.need_snapshot = false;
                     return Ok(());
@@ -871,7 +895,7 @@ impl Canvas {
                 }
                 let mut event = json!({"event":"frame","width":w,"height":h,"generation":buf.generation(),
                     "first_row":top,"end_row":bottom,"first_col":left,"end_col":right,
-                    "canvas":true,"native_rows":native,"band_token":v.band_token,"read_pixels":total});
+                    "canvas":v.canvas.is_some(),"native_rows":native,"band_token":v.band_token,"read_pixels":total});
                 if enabled {
                     event["sent_at_unix_ns"] = json!(super::unix_time_ns());
                 }
@@ -880,7 +904,7 @@ impl Canvas {
                 if let Some(send) = send {
                     let sample = super::FrameSample {
                         // 整组合成时间只记在首个发布的页面，避免重复计时。
-                        servo_paint_ns: self.paint_ns.replace(0),
+                        servo_paint_ns: paint_ns.replace(0),
                         readback_ns,
                         dirty_compare_ns,
                         ipc_send_ns: send.elapsed().as_nanos() as u64,

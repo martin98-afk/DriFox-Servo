@@ -1163,7 +1163,7 @@ impl WebViewDelegate for Page {
                         "compact_lines":self.shared_canvas && *COMPACT_LINES,
                         "script_batch":self.shared_canvas,
                         "iosurface":!self.shared_canvas && cfg!(target_os = "macos"),
-                        "shared_texture": if self.shared_canvas {
+                        "shared_texture": if self.shared_canvas || self.context.borrow().as_ref().is_some_and(|c| c.retains_back_buffer()) {
                             ""
                         } else if cfg!(target_os = "macos") {
                             "iosurface"
@@ -1499,8 +1499,8 @@ fn graphics_backend_retries_only_after_switching() {
     );
 }
 
-// Qt 5 的 ANGLE 保留外部 D3D11 设备直到进程退出。共享宿主只建一个设备，
-// 各页依然独占 GL 上下文和帧缓冲。最后一页关闭后的空闲复用期也沿用该设备。
+// Qt 5 的 ANGLE 保留外部 D3D11 设备直到进程退出。独立页和画布分别
+// 复用设备，最后一页关闭后不保留 GL 上下文和帧缓冲。
 #[derive(Default)]
 struct HostGraphics {
     canvases: Vec<Weak<canvas::Canvas>>,
@@ -1508,18 +1508,35 @@ struct HostGraphics {
     idle_release: idle_release::IdleRelease,
     #[cfg(windows)]
     device: Option<servo::SoftwareRenderingDevice>,
+    // 硬件档的独立页与画布可能选中不同适配器，不能相互覆盖。
+    #[cfg(windows)]
+    canvas_device: Option<servo::SoftwareRenderingDevice>,
 }
 
 impl HostGraphics {
+    // 本地 WARP 使用像素交付，不需要给 Qt 保留交换链前缓冲。
+    // WGL 初始化失败后也会重走这里。硬件和远程页面仍支持共享纹理。
+    #[cfg(windows)]
+    fn use_retained_pixels(remote: bool) -> bool {
+        !remote
+            && std::env::var("DRIFOX_SERVO_GRAPHICS").as_deref() != Ok("accelerated")
+            && surfman::Connection::new().is_ok_and(|c| c.gl_api() == surfman::GLApi::GLES)
+    }
+
     fn create_context(&mut self, remote: bool) -> Result<SoftwareRenderingContext, Box<dyn Error>> {
         #[cfg(not(windows))]
         let _ = remote;
         let size = PhysicalSize::new(1, 1);
         #[cfg(windows)]
         if let Some(device) = &self.device {
-            let context = device
-                .create_context(size)
-                .map_err(|e| format!("Servo graphics initialization: {e:?}"))?;
+            let context = if Self::use_retained_pixels(remote) {
+                device
+                    .create_retained_context(size)
+                    .or_else(|_| device.create_context(size))
+            } else {
+                device.create_context(size)
+            }
+            .map_err(|e| format!("Servo graphics initialization: {e:?}"))?;
             context
                 .make_current()
                 .map_err(|e| format!("Servo context: {e:?}"))?;
@@ -1539,6 +1556,9 @@ impl HostGraphics {
                         );
                         SoftwareRenderingContext::new(size)
                     })
+                } else if Self::use_retained_pixels(remote) {
+                    SoftwareRenderingContext::new_retained(size)
+                        .or_else(|_| SoftwareRenderingContext::new(size))
                 } else {
                     SoftwareRenderingContext::new(size)
                 }
@@ -1751,6 +1771,7 @@ impl HostView {
                     self.pending_damage = None;
                 }
                 if paused {
+                    self.need_snapshot = true;
                     // Hidden pages no longer need a full-size readback buffer, frame map, or
                     // software surface. Drop their CPU-side pixel storage immediately.
                     // 共享纹理仍可能由 Qt 使用，暂停期间也必须等到它的回执。
@@ -1785,12 +1806,22 @@ impl HostView {
                     self.need_snapshot = true;
                     self.pending_damage = Some(view.viewport_rect());
                     page.dirty.set(true);
+                } else if self.context.retains_back_buffer() {
+                    self.need_snapshot = true;
+                    // 调整尺寸时映射可能先到。新容量与当前视口不匹配时，
+                    // 等下一次绘制再交付，避免把旧尺寸的画面写入新映射。
+                    let size = self.context.size();
+                    if capacity == size.width as usize * size.height as usize * 4 {
+                        page.dirty.set(true);
+                    }
                 }
             }
             #[cfg(any(target_os = "macos", windows, all(unix, not(target_os = "macos"))))]
             Command::SurfaceStream { service } => {
-                if self.canvas.is_some() {
-                    message(view_id, json!({"event":"surface_failed"}));
+                if self.canvas.is_some() || self.context.retains_back_buffer() {
+                    if service.is_some() {
+                        message(view_id, json!({"event":"surface_failed"}));
+                    }
                     return Ok(());
                 }
                 let previous = self.using_iosurface();
@@ -2279,7 +2310,7 @@ impl HostView {
         return Some("dmabuf");
     }
 
-    fn paint(&mut self) -> Result<(), Box<dyn Error>> {
+    fn paint(&mut self, scratch: &mut canvas::Readback) -> Result<(), Box<dyn Error>> {
         if !self.frames_paused && !self.awaiting_frame && self.page.dirty.replace(false) {
             let metrics_enabled = self.frame_metrics.enabled;
             let context = &self.context;
@@ -2288,13 +2319,33 @@ impl HostView {
                 .map_err(|e| format!("Servo context: {e:?}"))?;
             context.prepare_for_rendering();
             let paint_started = metrics_enabled.then(Instant::now);
-            self.view.paint();
+            let damage = self.view.paint_with_damage();
             let servo_paint_ns =
                 paint_started.map_or(0, |started| started.elapsed().as_nanos() as u64);
             let size = context.size();
             // `prepare_for_rendering` binds Servo's current framebuffer. Rebind after painting
             // because page rendering may leave another framebuffer selected.
             context.prepare_for_rendering();
+            if context.retains_back_buffer() {
+                // 首帧、恢复和更换映射都要重建完整基准，不能只交付本次变化。
+                let rect = if self.need_snapshot {
+                    self.view.viewport_rect()
+                } else if let Some(rect) = damage {
+                    rect
+                } else {
+                    self.frame_metrics.record_unchanged();
+                    return Ok(());
+                };
+                let target = context.clone();
+                return scratch.publish(
+                    &*target,
+                    &Cell::new(servo_paint_ns),
+                    self,
+                    rect,
+                    #[cfg(target_os = "macos")]
+                    None,
+                );
+            }
             #[cfg(target_os = "macos")]
             if let Some(stream) = &self.surface_stream {
                 // 仅在长卡片切换可见带时检查左上角的标记。
@@ -3090,7 +3141,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         engine.spin_event_loop();
         graphics.paint_canvases(&mut views)?;
         for view in views.values_mut().filter(|v| v.canvas.is_none()) {
-            view.paint()?;
+            view.paint(&mut graphics.canvas_scratch)?;
         }
         for view in views.values().filter(|v| v.page.inspecting.get()) {
             if let Some(events) = view.page.take_console_events() {
